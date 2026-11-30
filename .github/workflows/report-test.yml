@@ -6,6 +6,8 @@ on:
   workflow_dispatch:
   push:
     paths: ['installer/report.ps1', '.github/report-fixture/**', '.github/workflows/report-test.yml']
+  pull_request:
+    paths: ['installer/report.ps1', '.github/report-fixture/**', '.github/workflows/report-test.yml']
 permissions:
   contents: read
 jobs:

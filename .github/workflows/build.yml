@@ -6,9 +6,17 @@ on:
   workflow_dispatch:
   push:
     tags: ['v*']
+  pull_request:
 permissions:
   contents: read
 jobs:
+  ctest:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run CTest suites
+        shell: pwsh
+        run: .\scripts\test-ctest.ps1
   installer:
     runs-on: windows-2025
     steps:
