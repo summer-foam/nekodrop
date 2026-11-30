@@ -40,6 +40,7 @@ $defs = '/D_AMD64_', '/D_WIN64', '/DAMD64', '/DNTDDI_VERSION=0x0A000010', '/D_WI
 Get-ChildItem $out -Filter *.obj | Remove-Item
 $kdir = Join-Path $repo 'kdriver'
 $shared = Join-Path $repo 'iwxradio\src'
+$radioCommon = Join-Path $repo 'radio_common'
 $common = '/nologo', '/c', '/kernel', '/GS-', '/Gy', '/Zp8', '/W4', '/WX', '/wd4324', '/O2', '/std:c++17', '/EHs-c-',
           '/GR-', '/utf-8', '/Zc:threadSafeInit-'
 # The WDF/WiFiCx glue: kernel headers only.
@@ -54,7 +55,7 @@ $stl = '/DNEKO_KERNEL', '/D_HAS_EXCEPTIONS=0', '/D_HAS_STATIC_RTTI=0', '/D_ITERA
        '/D_USE_STD_VECTOR_ALGORITHMS=0', '/D_CRT_SECURE_NO_WARNINGS', '/D_NO_CRT_STDIO_INLINE', '/DNOMINMAX', '/wd4996', '/wd4244', '/wd4815', '/wd4267'
 $hw = @('iwx.cpp', 'iwx_sta.cpp', 'iwx_scan.cpp', 'fw.cpp', 'rx_reorder.cpp' | ForEach-Object { Join-Path $shared $_ }) +
       @('kplat.cpp', 'kproxy.cpp', 'kdma.cpp', 'khal.cpp' | ForEach-Object { Join-Path $kdir $_ })
-& $tools.Cl @common @defs @stl "/I$kdir" "/I$shared" "/Fo$out\" @hw
+& $tools.Cl @common @defs @stl "/I$kdir" "/I$shared" "/I$radioCommon" "/Fo$out\" @hw
 if ($LASTEXITCODE -ne 0) { throw "compile failed ($LASTEXITCODE)" }
 $objs = Get-ChildItem $out -Filter *.obj | ForEach-Object FullName
 $link = Join-Path (Split-Path $tools.Cl) 'link.exe'

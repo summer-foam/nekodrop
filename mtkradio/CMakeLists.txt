@@ -17,6 +17,8 @@ endif()
 set(IWX_SRC ${CMAKE_CURRENT_SOURCE_DIR}/../iwxradio/src)
 set(MT_SRC ${CMAKE_CURRENT_SOURCE_DIR}/../mtradio/src)
 
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../radio_common ${CMAKE_CURRENT_BINARY_DIR}/radio_common)
+
 # Shared Wi-Fi station (join, WPA2/WPA3, TAP bridge) from iwxradio, driven via
 # StaDevice (iwxradio/src/sta_device.h) by mtk_station.cpp with mtradio's host CCMP.
 add_library(mtk_stashared STATIC
@@ -28,7 +30,7 @@ add_library(mtk_stashared STATIC
 target_include_directories(mtk_stashared PUBLIC ${IWX_SRC})
 target_compile_definitions(mtk_stashared PRIVATE ${MTK_DEFS})
 target_compile_options(mtk_stashared PRIVATE ${MTK_OPTS})
-target_link_libraries(mtk_stashared PUBLIC bcrypt setupapi)
+target_link_libraries(mtk_stashared PUBLIC radio_common bcrypt setupapi)
 
 add_executable(nekodrop-radio-mtk
   src/mtk_main.cpp
@@ -36,13 +38,14 @@ add_executable(nekodrop-radio-mtk
   src/mtk_dma.cpp
   src/mtk_station.cpp
   ${MT_SRC}/ccmp.cpp
-  ${IWX_SRC}/proxy.cpp
   ${IWX_SRC}/plat_win.cpp
 )
 target_include_directories(nekodrop-radio-mtk PRIVATE src ${IWX_SRC} ${MT_SRC} ../driver/regproxy)
 target_compile_definitions(nekodrop-radio-mtk PRIVATE ${MTK_DEFS})
 target_compile_options(nekodrop-radio-mtk PRIVATE ${MTK_OPTS})
-target_link_libraries(nekodrop-radio-mtk PRIVATE mtk_stashared setupapi winmm advapi32 bcrypt)
+target_link_libraries(nekodrop-radio-mtk PRIVATE radio_common mtk_stashared setupapi winmm advapi32 bcrypt)
+
+enable_testing()
 
 add_executable(ccmp_test
   ../mtradio/tests/ccmp_test.cpp
@@ -52,9 +55,9 @@ target_include_directories(ccmp_test PRIVATE ${MT_SRC})
 target_compile_definitions(ccmp_test PRIVATE ${MTK_DEFS})
 target_compile_options(ccmp_test PRIVATE ${MTK_OPTS})
 target_link_libraries(ccmp_test PRIVATE bcrypt)
+add_test(NAME ccmp COMMAND ccmp_test)
 
 add_executable(mtk_patch_test tests/mtk_patch_test.cpp)
 target_include_directories(mtk_patch_test PRIVATE src)
 target_compile_options(mtk_patch_test PRIVATE /UNDEBUG ${MTK_OPTS})
-enable_testing()
 add_test(NAME mtk_patch COMMAND mtk_patch_test)

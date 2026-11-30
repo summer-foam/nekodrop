@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-2.0-only
+cmake_minimum_required(VERSION 3.20)
+project(radio_common CXX)
+
+set(_radio_common_standalone OFF)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  set(_radio_common_standalone ON)
+  set(CMAKE_CXX_STANDARD 20)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+add_library(radio_common STATIC proxy.cpp)
+target_include_directories(radio_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(radio_common PRIVATE
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  target_compile_options(radio_common PRIVATE /W4 /EHsc)
+else()
+  target_compile_options(radio_common PRIVATE /W4 /permissive- /utf-8 /EHsc)
+endif()
+target_link_libraries(radio_common PUBLIC setupapi cfgmgr32 advapi32)
+
+if(_radio_common_standalone)
+  enable_testing()
+  add_executable(radio_common_test tests/radio_common_test.cpp)
+  target_compile_definitions(radio_common_test PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    target_compile_options(radio_common_test PRIVATE /W4 /EHsc /UNDEBUG)
+  else()
+    target_compile_options(radio_common_test PRIVATE /W4 /permissive- /utf-8 /EHsc /UNDEBUG)
+  endif()
+  target_link_libraries(radio_common_test PRIVATE radio_common)
+  add_test(NAME radio-common COMMAND radio_common_test)
+endif()

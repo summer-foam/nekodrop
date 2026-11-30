@@ -390,7 +390,7 @@ int main(int argc, char **argv) {
   }
 
   /* Full winawdl radio link daemon mode */
-  PipeServer pipe(RADIO_LINK_PIPE_NAME, stopping, 1u << 19);
+  PipeServer pipe(RADIO_LINK_PIPE_NAME, stopping, {.buffer_bytes = 1u << 19});
   if (!pipe.valid()) {
     log_line("bring-up failed: cannot create named pipe " RADIO_LINK_PIPE_NAME);
     dev.close();

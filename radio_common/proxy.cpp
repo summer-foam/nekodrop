@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "proxy.h"
-#include "regproxy_ioctl.h"
+#include "../driver/regproxy/regproxy_ioctl.h"
 
 namespace {
 

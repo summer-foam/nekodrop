@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Lock-free single-producer / single-consumer shared-memory data plane between
- * the radio daemon (iwxradio / mtkradio) and awdld.
+ * the radio daemon (iwxradio / mtradio / mtkradio) and awdld.
  *
  * Control messages (HELLO, SET_CHANNEL, SET_BSSID_FILTER, SET_ADDRESS) and
  * disconnect detection remain on the existing Named Pipe; high-rate 802.11
@@ -10,8 +10,12 @@
  */
 #pragma once
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <sddl.h>
 

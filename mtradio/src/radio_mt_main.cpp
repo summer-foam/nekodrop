@@ -1864,7 +1864,7 @@ private:
     for (Peer &p : _peers) {
       if (p.tx_ba &&
           awdl::ba_tx_session_idle(false, _window_retry_queue.size(), queue_empty ? 0u : 1u,
-                                   p.last_tx_ba_us, p.tx_ba_agreed_us, t)) {
+                                   p.last_tx_ba_us, p.tx_ba_agreed_us, t, 1500000ULL)) {
         end_peer_tx_ba(p, "idle");
       }
     }
@@ -2651,7 +2651,8 @@ int main(int argc, char **argv) {
   else if (opt->test_switch) rc = test_switch(dev, opt->test_switch);
   else if (opt->test_scan) rc = test_scan(dev);
   else {
-    PipeServer pipe(RADIO_LINK_PIPE_NAME, [] { return g_stop.load(); }, dev.is_mt7925());
+    PipeServer pipe(RADIO_LINK_PIPE_NAME, [] { return g_stop.load(); },
+                    {.enable_shm = dev.is_mt7925()});
     if (!pipe.valid()) {
       say("bring-up failed: cannot create %s (%lu): already running?", RADIO_LINK_PIPE_NAME, GetLastError());
       dev.close();

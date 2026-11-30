@@ -12,7 +12,7 @@
 #include "../src/dma_runs.h"
 #include "../src/cards.h"
 #include "../src/fw.h"
-#include "../src/awdl_policy.h"
+#include "awdl_policy.h"
 #include "../src/coex_plan.h"
 #include "../src/sta_yield.h"
 #include "../src/crypto.h"
