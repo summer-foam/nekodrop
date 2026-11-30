@@ -82,6 +82,7 @@ if ((Get-Command cargo -ErrorAction SilentlyContinue) -and (Test-Path "$wd\Cargo
 } else { '  (no Rust or no third_party\WirDrop: Apple ID sign-in left out)' }
 
 'driver'
+& "$PSScriptRoot\test-ctest.ps1" -Suite mtk-common | Out-Null
 & "$repo\driver\regproxy\build.ps1" | Out-Null
 New-Item -ItemType Directory -Force "$stage\driver" | Out-Null
 Copy-Item "$repo\driver\regproxy\build\winawdl_regproxy.inf", "$repo\driver\regproxy\build\winawdl_regproxy.dll" "$stage\driver\"
@@ -192,14 +193,17 @@ $devourerLicense = @("$repo\third_party\winawdl\upstream\devourer\LICENSE", "$re
   Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($devourerLicense) { Copy-Item $devourerLicense "$stage\licenses\devourer-GPL-2.0.txt" }
 
+$iss = "$repo\installer\nekodrop.iss"
+$appVersion = if ((Get-Content $iss -Raw) -match '#define\s+AppVersion\s+"([^"]+)"') { $Matches[1] } else { throw "AppVersion not found in $iss" }
+
 $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") |
         Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($iscc) {
-  & $iscc "$repo\installer\nekodrop.iss" | Out-Null
+  & $iscc $iss | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)" }
   Get-ChildItem "$repo\build\nekodrop-*-setup.exe" | Select-Object Name, Length
 } else {
-  $zip = "$repo\build\nekodrop-2.3.3-windows-x64.zip"
+  $zip = "$repo\build\nekodrop-$appVersion-windows-x64.zip"
   Compress-Archive "$stage\*" $zip -Force
   "Inno Setup not found: made $zip instead (unzip, then run install.ps1 as administrator)."
 }

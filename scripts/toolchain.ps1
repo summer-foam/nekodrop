@@ -51,6 +51,13 @@ function Initialize-Toolchain {
   $cmakeDir = "$vsRoot\Common7\IDE\CommonExtensions\Microsoft\CMake"
   $env:PATH = "$msvcBin;$llvm;$cmakeDir\CMake\bin;$cmakeDir\Ninja;$kit\bin\$kitVersion\x64;$env:PATH"
 
+  $cmakeExe = "$cmakeDir\CMake\bin\cmake.exe"
+  $ctestExe = "$cmakeDir\CMake\bin\ctest.exe"
+  $ninjaExe = "$cmakeDir\Ninja\ninja.exe"
+  if (-not (Test-Path $cmakeExe)) { $cmakeExe = (Get-Command cmake -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source) }
+  if (-not (Test-Path $ctestExe)) { $ctestExe = (Get-Command ctest -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source) }
+  if (-not (Test-Path $ninjaExe)) { $ninjaExe = (Get-Command ninja -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source) }
+
   $toolsDir = Get-ChildItem "$wdk\Tools" -Directory -ErrorAction SilentlyContinue |
               Where-Object { Test-Path "$($_.FullName)\x64\devcon.exe" } |
               Sort-Object Name | Select-Object -Last 1
@@ -58,12 +65,44 @@ function Initialize-Toolchain {
     VsRoot   = $vsRoot
     Cl       = "$msvcBin\cl.exe"
     ClangCl  = "$llvm\clang-cl.exe"
-    CMake    = "$cmakeDir\CMake\bin\cmake.exe"
-    Ninja    = "$cmakeDir\Ninja\ninja.exe"
+    CMake    = $cmakeExe
+    CTest    = $ctestExe
+    Ninja    = $ninjaExe
     InfVerif = "$($toolsDir.FullName)\x64\infverif.exe"
     DevCon   = "$($toolsDir.FullName)\x64\devcon.exe"
     SignTool = "$kit\bin\$kitVersion\x64\signtool.exe"
     Inf2Cat  = "$wdk\bin\$wdkVersion\x86\Inf2Cat.exe"
     StampInf = "$wdk\bin\$wdkVersion\x64\stampinf.exe"
   }
+}
+
+# Configures and builds a CMake project with Ninja + MSVC, then runs its CTest
+# suite. Prints CTest output on failure even when caller pipes to Out-Null.
+function Invoke-CMakeCTest {
+  param(
+    [Parameter(Mandatory)][string]$SourceDir,
+    [Parameter(Mandatory)][string]$BuildDir,
+    [ValidateSet('C', 'CXX')][string]$Lang = 'CXX',
+    $Tools
+  )
+  if (-not $Tools) { $Tools = Initialize-Toolchain }
+  if (-not $Tools.CMake -or -not $Tools.CTest -or -not $Tools.Ninja) {
+    throw 'CMake, CTest, or Ninja not found in Visual Studio or PATH'
+  }
+  $compilerVar = if ($Lang -eq 'C') { "-DCMAKE_C_COMPILER=$($Tools.Cl)" } else { "-DCMAKE_CXX_COMPILER=$($Tools.Cl)" }
+  & $Tools.CMake -S $SourceDir -B $BuildDir -G Ninja `
+    "-DCMAKE_MAKE_PROGRAM=$($Tools.Ninja)" `
+    $compilerVar `
+    -DCMAKE_BUILD_TYPE=Release
+  if ($LASTEXITCODE -ne 0) { throw "cmake configure failed in $SourceDir ($LASTEXITCODE)" }
+
+  & $Tools.CMake --build $BuildDir
+  if ($LASTEXITCODE -ne 0) { throw "cmake build failed in $BuildDir ($LASTEXITCODE)" }
+
+  $testOut = & $Tools.CTest --test-dir $BuildDir -C Release --output-on-failure 2>&1
+  if ($LASTEXITCODE -ne 0) {
+    $testOut | Write-Host
+    throw "ctest failed in $BuildDir ($LASTEXITCODE)"
+  }
+  $testOut
 }

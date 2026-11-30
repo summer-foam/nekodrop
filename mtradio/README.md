@@ -65,7 +65,7 @@ port sends.
 ## Build and test
 
     scripts\fetch-deps.ps1
-    scripts\build-radio-mt.ps1      # -> build\mtradio (runs ccmp_test + test-awdl-policy)
+    scripts\build-radio-mt.ps1      # -> build\mtradio (runs ctest: mt7925-nic-reply, ccmp, awdl-policy)
 
 Hardware tests take the card from Windows for a minute (the wired network
 stays up) and always give it back to MediaTek's driver. Run them elevated:

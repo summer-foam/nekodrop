@@ -19,18 +19,7 @@ if (-not $hasMt7902 -and -not $hasMt7925) {
 }
 
 $build = Join-Path $repo 'build\mtradio'
-& $tools.CMake -S $src -B $build -G Ninja `
-  "-DCMAKE_MAKE_PROGRAM=$($tools.Ninja)" `
-  "-DCMAKE_CXX_COMPILER=$($tools.Cl)" `
-  -DCMAKE_BUILD_TYPE=Release
-if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
-
-& $tools.CMake --build $build
-if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
-& (Join-Path $build 'ccmp_test.exe')
-if ($LASTEXITCODE -ne 0) { throw "ccmp_test failed ($LASTEXITCODE)" }
-& (Join-Path $build 'test-awdl-policy.exe')
-if ($LASTEXITCODE -ne 0) { throw "test-awdl-policy failed ($LASTEXITCODE)" }
+Invoke-CMakeCTest -SourceDir $src -BuildDir $build -Tools $tools
 
 # The MediaTek Windows driver's copy of this firmware answers no unified (UNI)
 # commands, so the daemon needs linux-firmware's.

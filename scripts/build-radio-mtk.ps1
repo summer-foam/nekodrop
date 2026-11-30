@@ -16,16 +16,7 @@ foreach ($f in 'WIFI_MT7922_patch_mcu_1_1_hdr.bin', 'WIFI_RAM_CODE_MT7922_1.bin'
 }
 
 $build = Join-Path $repo 'build\mtkradio'
-& $tools.CMake -S $src -B $build -G Ninja `
-  "-DCMAKE_MAKE_PROGRAM=$($tools.Ninja)" `
-  "-DCMAKE_CXX_COMPILER=$($tools.Cl)" `
-  -DCMAKE_BUILD_TYPE=Release
-if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
-
-& $tools.CMake --build $build
-if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
-& (Join-Path $build 'ccmp_test.exe')
-if ($LASTEXITCODE -ne 0) { throw "ccmp_test failed ($LASTEXITCODE)" }
+Invoke-CMakeCTest -SourceDir $src -BuildDir $build -Tools $tools
 
 $fwDest = Join-Path $build 'firmware'
 New-Item -ItemType Directory -Force $fwDest | Out-Null
