@@ -1,0 +1,141 @@
+From e8faf4bc833953ec7e43f40d7d077388497110d9 Mon Sep 17 00:00:00 2001
+From: nekodrop <nekodrop@localhost>
+Date: Mon, 30 Nov 2026 11:48:48 +0800
+Subject: [PATCH] awdl: add experimental -H (HE80) and -M <mtu> flags
+
+Add host_if_set_mtu() (-M 1280..1500, default 1450) and
+frame_fixup_set_he() (-H to set Wi-Fi 6 HE80 bit in TLV 12) (#65).
+---
+ awdl/win/frame_fixup.c | 17 +++++++++++++++++
+ awdl/win/frame_fixup.h |  2 ++
+ awdl/win/host_if.c     |  8 +++++++-
+ awdl/win/host_if.h     |  2 ++
+ awdl/win/main.c        | 12 +++++++++++-
+ 5 files changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/awdl/win/frame_fixup.c b/awdl/win/frame_fixup.c
+index 2998535..fce98d9 100644
+--- a/awdl/win/frame_fixup.c
++++ b/awdl/win/frame_fixup.c
+@@ -44,6 +44,11 @@ static const uint8_t awdl_action[] = {0x7F, 0x00, 0x17, 0xF2, 0x08};
+ static int announce_two_streams;
+ static int announce_short_gi;
+ static int announce_width_mhz = 20;
++static int announce_he;
++#define TLV_DATA_PATH_STATE 12
++void frame_fixup_set_he(int enable) {
++	announce_he = enable ? 1 : 0;
++}
+ 
+ void frame_fixup_announce(int two_streams, int short_guard_interval, int width_mhz) {
+ 	announce_two_streams = two_streams;
+@@ -159,6 +164,18 @@ int frame_fixup_sent(uint8_t *frame, int length, int capacity) {
+ 	if (announce_two_streams && value_len > HT_SECOND_STREAM_RATES_OFFSET)
+ 		value[HT_SECOND_STREAM_RATES_OFFSET] = HT_ALL_RATES;
+ 
++	/* Experimental Wi-Fi 6 HE80 flag in Data Path State TLV (12): ext_flags |= 0x0100
++	 * (bit 0 of high byte at TLV value offset 14 when flags bit 0x8000 is set, #65). */
++	if (announce_he && announce_width_mhz >= 80) {
++		int dp = -1;
++		walk_tlvs(frame, offset, length - fcs_len, TLV_DATA_PATH_STATE, &dp);
++		if (dp >= 0) {
++			int dp_len = (int) read_le16(frame + dp + 1);
++			uint8_t *dp_val = frame + dp + TLV_HEADER_LEN;
++			if (dp_len >= 15 && (read_le16(dp_val) & 0x8000u))
++				dp_val[14] |= 0x01u;
++		}
++	}
+ 	/* Only a frame that ends on a TLV, as OWL's do, can take one more. */
+ 	if (announce_width_mhz < 80 || fcs_len || end != length || length + VHT_TLV_LEN > capacity)
+ 		return length;
+diff --git a/awdl/win/frame_fixup.h b/awdl/win/frame_fixup.h
+index 7a9f93e..cf83407 100644
+--- a/awdl/win/frame_fixup.h
++++ b/awdl/win/frame_fixup.h
+@@ -25,3 +25,5 @@ int frame_fixup_sent(uint8_t *frame, int length, int capacity);
+  * `width_mhz` is the channel the radio receives on; at 80 the frames also
+  * carry VHT capabilities, which OWL does not send. */
+ void frame_fixup_announce(int two_streams, int short_guard_interval, int width_mhz);
++/* Optional experimental Wi-Fi 6 HE80 flag in AWDL Data Path State TLV (12). */
++void frame_fixup_set_he(int enable);
+diff --git a/awdl/win/host_if.c b/awdl/win/host_if.c
+index 7f976ca..24ae33e 100644
+--- a/awdl/win/host_if.c
++++ b/awdl/win/host_if.c
+@@ -17,6 +17,12 @@
+ #define RING_BYTES 0x400000
+ /* OWL's limit: leaves room for the AWDL and 802.11 headers in one frame. */
+ #define HOST_MTU 1450
++static unsigned long host_mtu = HOST_MTU;
++void host_if_set_mtu(unsigned long mtu) {
++	if (mtu < 1280) mtu = 1280;
++	if (mtu > 1500) mtu = 1500;
++	host_mtu = mtu;
++}
+ #define LINK_LOCAL_PREFIX_BITS 64
+ #define STACK_WAIT_MS 3000
+ #define STACK_POLL_MS 50
+@@ -89,7 +95,7 @@ static DWORD configure_ip6(const struct host_if *host) {
+ 	DWORD error = wait_for_ip6(&host->luid, &row);
+ 	if (error != NO_ERROR)
+ 		return error;
+-	row.NlMtu = HOST_MTU;
++	row.NlMtu = host_mtu;
+ 	/* AWDL has no routers, and its addresses follow from MACs, so router
+ 	 * discovery and duplicate address detection have nobody to ask. */
+ 	row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
+diff --git a/awdl/win/host_if.h b/awdl/win/host_if.h
+index f72c22e..cc28024 100644
+--- a/awdl/win/host_if.h
++++ b/awdl/win/host_if.h
+@@ -13,6 +13,8 @@ struct host_if;
+ 
+ /* Creates the adapter with `address` as its only link-local address. On
+  * failure returns NULL with the reason in `error`. */
++/* Optional experimental MTU override (clamped 1280..1500; default 1450). */
++void host_if_set_mtu(unsigned long mtu);
+ struct host_if *host_if_open(const uint8_t address[16], char *error, size_t error_len);
+ /* Removes the adapter again. */
+ void host_if_close(struct host_if *host);
+diff --git a/awdl/win/main.c b/awdl/win/main.c
+index d93c719..9541ba6 100644
+--- a/awdl/win/main.c
++++ b/awdl/win/main.c
+@@ -127,9 +127,11 @@ int main(int argc, char *argv[]) {
+ 	const char *host_name = HOST_IF_NAME;
+ 	int streams = DEFAULT_STREAMS;
+ 	int short_guard_interval = 1;
++	int enable_he = 0;
++	unsigned long host_mtu = 1450;
+ 	int option;
+ 	winawdl_join_segments(DEFAULT_JOIN_WAIT_US);
+-	while ((option = getopt(argc, argv, "c:nrs:lj:v")) != -1) {
++	while ((option = getopt(argc, argv, "c:nrs:lj:HM:v")) != -1) {
+ 		if (option == 'c') {
+ 			channel = atoi(optarg);
+ 		} else if (option == 'n') {
+@@ -142,6 +144,11 @@ int main(int argc, char *argv[]) {
+ 			short_guard_interval = 0;
+ 		} else if (option == 'j') {
+ 			winawdl_join_segments(atoi(optarg));
++		} else if (option == 'H') {
++			enable_he = 1;
++		} else if (option == 'M') {
++			host_mtu = (unsigned long) atoi(optarg);
++			host_if_set_mtu(host_mtu);
+ 		} else if (option == 'v') {
+ 			if (log_level < LOG_TRACE)
+ 				log_level++;
+@@ -175,6 +182,9 @@ int main(int argc, char *argv[]) {
+ 	}
+ 	frame_fixup_announce(streams == 2, short_guard_interval,
+ 			     radio_client_width_mhz(winawdl_radio()));
++	frame_fixup_set_he(enable_he);
++	if (enable_he || host_mtu != 1450)
++		log_info("experimental high-throughput: HE80=%d, MTU=%lu", enable_he, host_mtu);
+ 	/* The radio's RSSI scale is not calibrated, so do not gate peers on it. */
+ 	state.awdl_state.filter_rssi = 0;
+ 	log_info("AWDL address %s on channel %d", ether_ntoa(&state.io.if_ether_addr), channel);
+-- 
+2.55.0.windows.2
+

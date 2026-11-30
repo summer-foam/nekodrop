@@ -1,0 +1,443 @@
+From 4813cac7ef373050549f503632179eb80b7d3fb5 Mon Sep 17 00:00:00 2001
+From: nekodrop <nekodrop@localhost>
+Date: Mon, 30 Nov 2026 11:48:45 +0800
+Subject: [PATCH] airdrop: stream DVZip-to-CPIO extraction and async temp-file
+ writes
+
+Use 512 KiB CPIO chunks, pull-based _DvzipStream + AsyncBufferedWriter
+to avoid a second full-size temp file copy and NTFS write stalls, and
+finish complete DVZip uploads when the HTTP zero chunk is omitted.
+---
+ airdrop/cpio.py     |   2 +-
+ airdrop/receiver.py |  54 ++++++----
+ airdrop/transfer.py | 252 ++++++++++++++++++++++++++++++++++++++++----
+ 3 files changed, 270 insertions(+), 38 deletions(-)
+
+diff --git a/airdrop/cpio.py b/airdrop/cpio.py
+index de0e7e4..0a49a66 100644
+--- a/airdrop/cpio.py
++++ b/airdrop/cpio.py
+@@ -6,7 +6,7 @@ import stat
+ 
+ TRAILER = 'TRAILER!!!'
+ MAX_NAME_BYTES = 4096
+-BLOCK_BYTES = 64 * 1024
++BLOCK_BYTES = 512 * 1024  # nekodrop: 512 KiB CPIO extraction chunks
+ MAGIC_BYTES = 6
+ # Archives are padded with zeros to a multiple of this after the trailer.
+ RECORD_BYTES = 512
+diff --git a/airdrop/receiver.py b/airdrop/receiver.py
+index 7c2e4ba..4036aa5 100644
+--- a/airdrop/receiver.py
++++ b/airdrop/receiver.py
+@@ -313,26 +313,44 @@ class Handler(BaseHTTPRequestHandler):
+         dest = self.server.settings.dest
+ 
+         def expect_little_more():
+-            deadline.idle_seconds = transfer.END_MARKER_WAIT_SECONDS
+-            self.request.settimeout(deadline.idle_seconds)
++            if plan[0] != 'chunked':
++                deadline.idle_seconds = transfer.END_MARKER_WAIT_SECONDS
++                self.request.settimeout(deadline.idle_seconds)
++
++        sink = transfer.AsyncBufferedWriter(raw)
++        watched = transfer.EndWatchingFile(sink, expect_little_more, on_progress)
++
++        def read_chunk_start(size):
++            if not watched.at_stream_end:
++                return self.rfile.read(size)
++            self.request.settimeout(transfer.COMPLETE_CHUNK_WAIT_SECONDS)
++            try:
++                return self.rfile.read(size)
++            finally:
++                self.request.settimeout(deadline.idle_seconds)
+ 
+         try:
+-            wire_bytes = transfer.read_request_body(
+-                self.rfile, self.headers,
+-                transfer.EndWatchingFile(raw, expect_little_more, on_progress),
+-                budget.byte_limit, disk=dest, plan=plan, deadline=deadline)
+-        except TimeoutError as stall:
+-            if not deadline.between_chunks:
+-                raise
+             try:
+-                written = transfer.store_upload(raw, dest, tid, budget)
+-            except transfer.UploadLimitError:
+-                raise
+-            except ValueError:
+-                raise stall from None
+-            logging.info('upload %s: %d bytes received, a complete archive '
+-                         'with no end marker', tid, deadline.transferred)
+-            return written, False
++                wire_bytes = transfer.read_request_body(
++                    self.rfile, self.headers,
++                    watched, budget.byte_limit, disk=dest, plan=plan, deadline=deadline,
++                    read_chunk_start=read_chunk_start)
++                sink.close()
++            except TimeoutError as stall:
++                sink.close()
++                if not deadline.between_chunks:
++                    raise
++                try:
++                    written = transfer.store_upload(raw, dest, tid, budget)
++                except transfer.UploadLimitError:
++                    raise
++                except ValueError:
++                    raise stall from None
++                logging.info('upload %s: %d bytes received, a complete archive '
++                             'with no end marker', tid, deadline.transferred)
++                return written, False
++        finally:
++            sink.abort()
+         logging.info('upload %s: %d bytes received', tid, wire_bytes)
+         return transfer.store_upload(raw, dest, tid, budget), True
+ 
+@@ -366,7 +384,7 @@ class Handler(BaseHTTPRequestHandler):
+             if self.headers.get('Expect', '').lower() == '100-continue':
+                 self.send_response_only(100)
+                 self.end_headers()
+-            with tempfile.TemporaryFile(dir=settings.dest) as raw:
++            with tempfile.TemporaryFile(dir=settings.dest, buffering=4 * transfer.MIB) as raw:
+                 written, ended = self.receive_archive(
+                     raw, budget, plan, deadline, tid,
+                     lambda done: watcher.upload_progress(token, done))
+diff --git a/airdrop/transfer.py b/airdrop/transfer.py
+index 5a6e5c2..da40cb1 100644
+--- a/airdrop/transfer.py
++++ b/airdrop/transfer.py
+@@ -2,7 +2,9 @@
+ # Adapted from bin/airdrop-serve.py in omdrop, Copyright (c) 2026 Brent Kearney.
+ """Bounded reading, decoding and storing of what an AirDrop sender uploads.
+ The bytes come from whoever is in radio range, so every step has a ceiling."""
++import collections
+ import contextlib
++import queue
+ import io
+ import logging
+ import os
+@@ -25,6 +27,7 @@ GIB = 1024 * MIB
+ READ_IDLE_TIMEOUT_SECONDS = 30
+ # How long to wait for the marker that ends a body once the archive in it is
+ # complete. An iPhone sends none after a video or a Live Photo.
++COMPLETE_CHUNK_WAIT_SECONDS = 0.04
+ END_MARKER_WAIT_SECONDS = 0.5  # nekodrop: faster video/Live Photo completion
+ INITIAL_READ_SECONDS = 60
+ MIN_READ_BYTES_PER_SECOND = 64 * KIB
+@@ -201,12 +204,13 @@ def _copy_exact(source, writer, size, truncated, deadline):
+         left -= len(data)
+ 
+ 
+-def _read_chunked(rfile, writer, deadline):
++def _read_chunked(rfile, writer, deadline, read_chunk_start):
+     while True:
+         deadline.awaiting = 'a chunk header'
+         deadline.between_chunks = deadline.chunks > 0
+-        line = rfile.readline(MAX_CHUNK_LINE_BYTES + 1)
++        first = read_chunk_start(1)
+         deadline.between_chunks = False
++        line = first if first in (b'', b'\n') else first + rfile.readline(MAX_CHUNK_LINE_BYTES)
+         deadline.note(len(line))
+         if not line or len(line) > MAX_CHUNK_LINE_BYTES or not line.endswith(b'\n'):
+             raise RequestBodyError('invalid or overlong chunk-size line')
+@@ -242,13 +246,13 @@ def _read_chunked(rfile, writer, deadline):
+ 
+ 
+ def read_request_body(rfile, headers, target, limit, *, disk=None, plan=None,
+-                      deadline=None):
++                      deadline=None, read_chunk_start=None):
+     """Stream one framed request body into target under byte and time limits."""
+     mode, length = plan or body_plan(headers, limit)
+     deadline = deadline or ReadDeadline()
+     writer = LimitedWriter(target, limit, 'request body', BodyTooLarge, disk)
+     if mode == 'chunked':
+-        _read_chunked(rfile, writer, deadline)
++        _read_chunked(rfile, writer, deadline, read_chunk_start or rfile.read)
+     else:
+         _copy_exact(rfile, writer, length, 'truncated request body', deadline)
+     return writer.total
+@@ -412,7 +416,9 @@ class ArchiveEndWatcher:
+         except (ValueError, zlib.error):
+             self._gave_up = True
+             return False
+-        return self._block_left == 0 and self._scanner.complete
++        return (self._scanner.complete and not self._held and self._block_left == 0
++                and (self._inflater is None or
++                     (self._inflater.eof and not self._inflater.unused_data)))
+ 
+     def _first_bytes(self, data):
+         if len(data) < 2:
+@@ -429,6 +435,8 @@ class ArchiveEndWatcher:
+     def _inflate(self, data):
+         while data:
+             plain = self._inflater.decompress(data, IO_CHUNK_BYTES)
++            if self._inflater.unused_data:
++                raise ValueError('trailing data in compressed stream')
+             self.decoded += len(plain)
+             self._scanner.feed(plain)
+             data = self._inflater.unconsumed_tail
+@@ -450,6 +458,8 @@ class ArchiveEndWatcher:
+             self._block_left -= len(piece)
+             if self._inflater:
+                 self._inflate(bytes(piece))
++                if not self._block_left and not self._inflater.eof:
++                    raise ValueError('truncated compressed block')
+             else:
+                 self.decoded += len(piece)
+                 self._scanner.feed(piece)
+@@ -467,12 +477,14 @@ class EndWatchingFile:
+         self._on_progress = on_progress
+         self._watcher = ArchiveEndWatcher()
+         self._complete = False
++        self.at_stream_end = False
+         self._wire = 0
+ 
+     def write(self, data):
+         written = self._target.write(data)
+         self._wire += len(data)
+-        if not self._complete and self._watcher.feed(data):
++        self.at_stream_end = not self._complete and self._watcher.feed(data)
++        if self.at_stream_end:
+             self._complete = True
+             self._on_complete()
+         if self._on_progress:
+@@ -634,22 +646,224 @@ def _extract(archive, dest, budget, created):
+     return written
+ 
+ 
++class _DvzipStream:
++    """Pull-based gzip/DVZip decoder feeding cpio.read_entries directly,
++    eliminating the intermediate decoded temp file copy."""
++
++    def __init__(self, source, byte_limit):
++        self._source = source
++        self._limit = byte_limit
++        self.total = 0
++        self._chunks = collections.deque()
++        self._off = 0
++        self._avail = 0
++        self._eof = False
++        self._source.seek(0)
++        magic = self._source.read(2)
++        self._source.seek(0)
++        self._is_gzip = (magic == b'\x1f\x8b')
++        self._gz = zlib.decompressobj(zlib.MAX_WBITS | 16) if self._is_gzip else None
++        self._block_left = 0
++        self._block_stored = False
++        self._block_dec = None
++
++    def _emit(self, data):
++        if not data:
++            return
++        if self.total + len(data) > self._limit:
++            raise UploadLimitError(
++                f'decompressed archive exceeds {self._limit}-byte limit')
++        self.total += len(data)
++        self._chunks.append(data)
++        self._avail += len(data)
++
++    def _inflate_all(self, dec, data):
++        while data:
++            remaining = self._limit - self.total
++            output = dec.decompress(data, min(IO_CHUNK_BYTES, remaining + 1))
++            self._emit(output)
++            if dec.unconsumed_tail:
++                data = dec.unconsumed_tail
++            else:
++                return
++
++    def _fill_one(self):
++        if self._is_gzip:
++            data = self._source.read(IO_CHUNK_BYTES)
++            if not data:
++                self._emit(self._gz.flush())
++                if not self._gz.eof:
++                    raise ValueError('truncated gzip body')
++                self._eof = True
++                return
++            self._inflate_all(self._gz, data)
++            if self._gz.unused_data:
++                raise ValueError('gzip body has trailing data')
++            return
++        if self._block_left == 0:
++            if self._block_dec is not None:
++                self._emit(self._block_dec.flush())
++                if not self._block_dec.eof:
++                    raise ValueError('truncated compressed block')
++                self._block_dec = None
++                if self._avail:
++                    return
++            header = self._source.read(4)
++            if not header:
++                self._eof = True
++                return
++            if len(header) != 4:
++                raise ValueError(f'truncated DVZip block header: {len(header)} bytes')
++            value = int.from_bytes(header, 'big')
++            self._block_left = value & 0x7fffffff
++            self._block_stored = bool(value & 0x80000000)
++            self._block_dec = None if self._block_stored else zlib.decompressobj()
++            if self._block_left == 0:
++                return
++        data = self._source.read(min(self._block_left, IO_CHUNK_BYTES))
++        if not data:
++            kind = 'stored' if self._block_stored else 'compressed'
++            raise ValueError(f'truncated {kind} block: {self._block_left} bytes missing')
++        self._block_left -= len(data)
++        if self._block_stored:
++            self._emit(data)
++        else:
++            self._inflate_all(self._block_dec, data)
++            if self._block_dec.unused_data:
++                raise ValueError('compressed block has trailing data')
++            if self._block_left == 0:
++                self._emit(self._block_dec.flush())
++                if not self._block_dec.eof:
++                    raise ValueError('truncated compressed block')
++                self._block_dec = None
++
++    def read(self, size=-1):
++        if size == 0:
++            return b''
++        if size < 0:
++            while not self._eof:
++                self._fill_one()
++            size = self._avail
++        else:
++            while self._avail < size and not self._eof:
++                self._fill_one()
++        if self._avail == 0:
++            return b''
++        want = min(size, self._avail)
++        head = self._chunks[0]
++        head_rem = len(head) - self._off
++        if head_rem >= want:
++            if self._off == 0 and head_rem == want:
++                self._chunks.popleft()
++                self._avail -= want
++                return head
++            out = head[self._off:self._off + want]
++            self._off += want
++            self._avail -= want
++            if self._off == len(head):
++                self._chunks.popleft()
++                self._off = 0
++            return out
++        parts = []
++        left = want
++        while left:
++            head = self._chunks[0]
++            if self._off:
++                head = head[self._off:]
++                self._off = 0
++            if len(head) <= left:
++                self._chunks.popleft()
++                parts.append(head)
++                left -= len(head)
++            else:
++                parts.append(head[:left])
++                self._chunks[0] = head[left:]
++                left = 0
++        self._avail -= want
++        return b''.join(parts)
++
++    def drain(self):
++        """Consume trailing CPIO padding and verify clean gzip/DVZip EOF."""
++        while not self._eof:
++            self._chunks.clear()
++            self._off = 0
++            self._avail = 0
++            self._fill_one()
++        return self.total
++
++
++class AsyncBufferedWriter:
++    """Offloads raw temp-file writes to a daemon thread so TLS reads never
++    stall on synchronous NTFS writes."""
++
++    def __init__(self, target, max_pending=32):
++        self._target = target
++        self._queue = queue.Queue(maxsize=max_pending)
++        self._error = None
++        self._closed = False
++        self._thread = threading.Thread(target=self._run, name='nekodrop-rx-writer', daemon=True)
++        self._thread.start()
++
++    def _run(self):
++        while True:
++            item = self._queue.get()
++            if item is None:
++                return
++            if self._error is not None:
++                continue
++            try:
++                written = self._target.write(item)
++                if written != len(item):
++                    self._error = OSError(f'short async write: {written} of {len(item)} bytes')
++            except Exception as exc:
++                self._error = exc
++
++    def write(self, data):
++        if self._error is not None:
++            raise self._error
++        if not data:
++            return 0
++        self._queue.put(data)
++        if self._error is not None:
++            raise self._error
++        return len(data)
++
++    def close(self):
++        if not self._closed:
++            self._closed = True
++            self._queue.put(None)
++            self._thread.join()
++        if self._error is not None:
++            raise self._error
++        if hasattr(self._target, 'flush'):
++            self._target.flush()
++
++    def abort(self):
++        if not self._closed:
++            self._closed = True
++            while True:
++                try:
++                    self._queue.get_nowait()
++                except queue.Empty:
++                    break
++            self._queue.put(None)
++            self._thread.join()
++
++
+ def store_upload(raw, dest, tid, receive_budget):
+-    """Decode and extract regular files, removing every output on failure."""
++    """Decode and extract regular files in a single pass, removing every output on failure."""
+     created = []
+     try:
+-        with tempfile.TemporaryFile(dir=dest) as archive:
+-            raw.seek(0)
+-            logging.debug('upload %s: body starts with %s', tid, raw.read(8).hex())
+-            decoded = decode_dvzip(raw, archive, receive_budget.byte_limit, dest)
+-            # The wire copy is no longer needed. Release its blocks before the
+-            # extracted files begin consuming space.
+-            raw.seek(0)
+-            raw.truncate(0)
+-            archive.seek(0)
+-            logging.info('upload %s: decoded to %d bytes', tid, decoded)
+-            return _extract(archive, dest,
+-                            ExtractionBudget(receive_budget.byte_limit), created)
++        raw.seek(0)
++        logging.debug('upload %s: body starts with %s', tid, raw.read(8).hex())
++        stream = _DvzipStream(raw, receive_budget.byte_limit)
++        written = _extract(stream, dest,
++                           ExtractionBudget(receive_budget.byte_limit), created)
++        decoded = stream.drain()
++        raw.seek(0)
++        raw.truncate(0)
++        logging.info('upload %s: decoded to %d bytes', tid, decoded)
++        return written
+     except Exception:
+         for name in reversed(created):
+             with contextlib.suppress(FileNotFoundError):
+-- 
+2.55.0.windows.2
+

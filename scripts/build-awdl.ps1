@@ -17,8 +17,10 @@ if (-not (Test-Path "$winawdl\upstream\owl\radiotap\radiotap.c")) {
   git -C "$winawdl" submodule update --init upstream/owl
   git -C "$winawdl\upstream\owl" submodule update --init radiotap
 }
-& python -I "$PSScriptRoot\patch-awdl.py" $winawdl
-if ($LASTEXITCODE -ne 0) { throw 'awdld patch failed' }
+& "$PSScriptRoot\apply-patch-queue.ps1" -TargetDir $winawdl -PatchDir "$repo\patches\winawdl-awdl" -Strip 1
+if ($LASTEXITCODE -ne 0) { throw 'awdld winawdl patch queue failed' }
+& "$PSScriptRoot\apply-patch-queue.ps1" -TargetDir "$winawdl\upstream\owl" -PatchDir "$repo\patches\owl" -Strip 1
+if ($LASTEXITCODE -ne 0) { throw 'awdld owl patch queue failed' }
 $env:PATH = "$MinGW;$env:PATH"
 $build = "$winawdl\build\awdl"
 $make = if (Test-Path "$MinGW\mingw32-make.exe") { "$MinGW\mingw32-make.exe" } else { "$MinGW\make.exe" }

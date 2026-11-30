@@ -1,0 +1,148 @@
+From efa516d8c8c6629fb2df50b5115e05cfbe17e693 Mon Sep 17 00:00:00 2001
+From: nekodrop <nekodrop@localhost>
+Date: Mon, 30 Nov 2026 11:48:46 +0800
+Subject: [PATCH] airdrop: support cancelling in-progress incoming uploads
+
+Allow {"do": "cancel", "id": "rN"} to abort an active /Upload
+immediately by closing the request socket and discarding temp data.
+---
+ airdrop/engine.py   | 45 +++++++++++++++++++++++++++++++++++++++++++--
+ airdrop/receiver.py | 25 ++++++++++++++++++++++++-
+ 2 files changed, 67 insertions(+), 3 deletions(-)
+
+diff --git a/airdrop/engine.py b/airdrop/engine.py
+index 6b8d631..b569c38 100644
+--- a/airdrop/engine.py
++++ b/airdrop/engine.py
+@@ -116,6 +116,8 @@ class Accepted:
+         self.folder = None
+         self.uploading = False
+         self.said = 0.0
++        self.cancelled = False
++        self._abort = None
+ 
+ 
+ def announced_files(ask):
+@@ -139,6 +141,7 @@ class Incoming(receiver.Watcher):
+         self.settings = settings
+         self._lock = threading.Lock()
+         self._waiting = {}
++        self._active = {}
+         self._keys = (f'r{number}' for number in itertools.count(1))
+ 
+     def _open(self, sender_name, model, files, links, waits, urls=None, contact=False, icon=''):
+@@ -211,7 +214,11 @@ class Incoming(receiver.Watcher):
+             self.events.say('answered', id=accepted.key, how='accepted')
+         elif accepted.uploading:
+             return None
+-        accepted.uploading = True
++        with self._lock:
++            if accepted.cancelled:
++                return None
++            accepted.uploading = True
++            self._active[accepted.key] = accepted
+         accepted.total = total or accepted.total
+         accepted.folder = self.settings.dest
+         self.events.say('incoming', id=accepted.key, done=0, total=accepted.total)
+@@ -226,11 +233,43 @@ class Incoming(receiver.Watcher):
+         shown = min(done, token.total) if token.total else done
+         self.events.say('incoming', id=token.key, done=shown, total=token.total)
+ 
++    def bind_abort(self, token, fn):
++        with self._lock:
++            token._abort = fn
++            cancelled = token.cancelled
++        if cancelled and fn:
++            try:
++                fn()
++            except OSError:
++                pass
++
++    def cancel(self, key):
++        if self.answer(key, False):
++            return True
++        with self._lock:
++            token = self._active.get(key)
++            if token is None:
++                return False
++            token.cancelled = True
++            fn = token._abort
++        if fn:
++            try:
++                fn()
++            except OSError:
++                pass
++        return True
++
+     def stored(self, token, names):
++        with self._lock:
++            self._active.pop(token.key, None)
++            token._abort = None
+         self.events.say('stored', id=token.key, folder=token.folder or self.settings.dest,
+                         names=names, live=transfer.live_photos(names))
+ 
+     def upload_failed(self, token, reason):
++        with self._lock:
++            self._active.pop(token.key, None)
++            token._abort = None
+         self.events.say('lost', id=token.key, reason=reason)
+ 
+ 
+@@ -752,7 +791,9 @@ class Engine:
+             self.sending.start(str(command.get('id')), command.get('peer'),
+                                [str(path) for path in command.get('files') or []], self.scope)
+         elif do == 'cancel':
+-            self.sending.cancel(str(command.get('id')))
++            cancel_id = str(command.get('id'))
++            self.sending.cancel(cancel_id)
++            self.incoming.cancel(cancel_id)
+         elif do == 'answer':
+             self.incoming.answer(str(command.get('id')), bool(command.get('accept')))
+         elif do == 'set':
+diff --git a/airdrop/receiver.py b/airdrop/receiver.py
+index 4036aa5..d29a51e 100644
+--- a/airdrop/receiver.py
++++ b/airdrop/receiver.py
+@@ -371,6 +371,18 @@ class Handler(BaseHTTPRequestHandler):
+             transfer.UPLOAD_SLOTS.release()
+             self.reject(DECLINED_STATUS, f'upload {tid} follows no accepted ask')
+             return
++        def _abort_upload():
++            try:
++                self.request.shutdown(socket.SHUT_RDWR)
++            except OSError:
++                pass
++            try:
++                self.request.close()
++            except OSError:
++                pass
++        bind_abort = getattr(watcher, 'bind_abort', None)
++        if bind_abort:
++            bind_abort(token, _abort_upload)
+         deadline = transfer.ReadDeadline()
+         plan = None
+         refused = None
+@@ -401,8 +413,19 @@ class Handler(BaseHTTPRequestHandler):
+         except Exception as error:
+             refused = 422, f'upload is not a valid bounded DVZip archive: {error}'
+         finally:
++            if bind_abort:
++                bind_abort(token, None)
+             transfer.UPLOAD_SLOTS.release()
+-            self.request.settimeout(transfer.READ_IDLE_TIMEOUT_SECONDS)
++            if not getattr(token, 'cancelled', False):
++                try:
++                    self.request.settimeout(transfer.READ_IDLE_TIMEOUT_SECONDS)
++                except OSError:
++                    pass
++        if getattr(token, 'cancelled', False):
++            logging.info('upload %s: cancelled locally', tid)
++            watcher.upload_failed(token, 'cancelled')
++            self.close_connection = True
++            return
+         if refused:
+             watcher.upload_failed(token, refused[1])
+             self.reject(*refused)
+-- 
+2.55.0.windows.2
+

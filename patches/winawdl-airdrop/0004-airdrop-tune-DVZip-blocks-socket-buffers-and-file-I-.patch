@@ -1,0 +1,177 @@
+From abea1dac44229d597daaf67a771d4d0fa5267af7 Mon Sep 17 00:00:00 2001
+From: nekodrop <nekodrop@localhost>
+Date: Mon, 30 Nov 2026 11:48:44 +0800
+Subject: [PATCH] airdrop: tune DVZip blocks, socket buffers, and file I/O
+
+Use 64 KiB DVZip blocks with adaptive incompressible-stream bypass,
+0.5 s tail wait, 512 KiB I/O chunks, 4 MiB socket/file buffers with
+TCP_NODELAY, and phase-tagged Unreachable diagnostics in sender.py.
+---
+ airdrop/receiver.py |  9 +++++++++
+ airdrop/sender.py   | 17 ++++++++++++++---
+ airdrop/transfer.py | 44 ++++++++++++++++++++++++++++++++++----------
+ 3 files changed, 57 insertions(+), 13 deletions(-)
+
+diff --git a/airdrop/receiver.py b/airdrop/receiver.py
+index 622a21f..df1b95f 100644
+--- a/airdrop/receiver.py
++++ b/airdrop/receiver.py
+@@ -150,8 +150,17 @@ class Handler(BaseHTTPRequestHandler):
+         finally:
+             self.request.settimeout(transfer.READ_IDLE_TIMEOUT_SECONDS)
+ 
++    rbufsize = 512 * 1024  # nekodrop: 512 KiB buffered TLS reads
++
+     def setup(self):
+         self.request.settimeout(transfer.READ_IDLE_TIMEOUT_SECONDS)
++        for opt in ((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
++                    (socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024),
++                    (socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)):
++            try:
++                self.request.setsockopt(*opt)
++            except OSError:
++                pass
+         # The handshake runs on this connection's own thread: done in accept,
+         # one sender dropping off mid-handshake would block every later one.
+         try:
+diff --git a/airdrop/sender.py b/airdrop/sender.py
+index 5b989e0..3cbc967 100644
+--- a/airdrop/sender.py
++++ b/airdrop/sender.py
+@@ -34,7 +34,7 @@ CONNECT_ATTEMPTS = 3
+ # The receiver's owner has this long to accept.
+ ASK_SECONDS = 90
+ UPLOAD_IDLE_SECONDS = 30
+-IO_BLOCK_BYTES = 64 * 1024
++IO_BLOCK_BYTES = 512 * 1024  # nekodrop: 512 KiB send reads
+ PROGRESS_SECONDS = 2
+ MIB = 1024 * 1024
+ HEADERS = {'User-Agent': 'AirDrop/1.0', 'Connection': 'keep-alive'}
+@@ -85,13 +85,24 @@ class Connection(http.client.HTTPConnection):
+         super().__init__(address, port, timeout=timeout)
+         self.scope = scope
+         self.context = context
++        self._phase = 'init'
+ 
+     def connect(self):
+         sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+         try:
+             sock.settimeout(self.timeout)
++            for opt in ((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
++                        (socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024),
++                        (socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)):
++                try:
++                    sock.setsockopt(*opt)
++                except OSError:
++                    pass
++            self._phase = 'tcp'
+             sock.connect((self.host, self.port, 0, self.scope))
++            self._phase = 'tls'
+             self.sock = self.context.wrap_socket(sock)
++            self._phase = 'http'
+         except OSError:
+             sock.close()
+             raise
+@@ -239,7 +250,7 @@ def receiver_identity(address, port, scope, context):
+     except (OSError, http.client.HTTPException) as error:
+         if refuses_certificate(error):
+             raise Unwilling(str(error)) from None
+-        raise Unreachable(str(error) or type(error).__name__) from None
++        raise Unreachable(f'{connection._phase}:{port} {error or type(error).__name__}') from None
+     except ValueError:
+         return None
+     finally:
+@@ -321,7 +332,7 @@ def ask_body(sender_name, files, transfer_id):
+ 
+ 
+ def _blocks(path):
+-    with open(path, 'rb') as source:
++    with open(path, 'rb', buffering=4 * MIB) as source:
+         while block := source.read(IO_BLOCK_BYTES):
+             yield block
+ 
+diff --git a/airdrop/transfer.py b/airdrop/transfer.py
+index 7c283b1..992a590 100644
+--- a/airdrop/transfer.py
++++ b/airdrop/transfer.py
+@@ -25,17 +25,17 @@ GIB = 1024 * MIB
+ READ_IDLE_TIMEOUT_SECONDS = 30
+ # How long to wait for the marker that ends a body once the archive in it is
+ # complete. An iPhone sends none after a video or a Live Photo.
+-END_MARKER_WAIT_SECONDS = 2
++END_MARKER_WAIT_SECONDS = 0.5  # nekodrop: faster video/Live Photo completion
+ INITIAL_READ_SECONDS = 60
+ MIN_READ_BYTES_PER_SECOND = 64 * KIB
+ MAX_METADATA_BYTES = 1 * MIB
+ MAX_ARCHIVE_MEMBERS = 512
+ MIN_FREE_BYTES = 1 * GIB
+ DISK_CHECK_INTERVAL = 16 * MIB
+-IO_CHUNK_BYTES = 64 * KIB
++IO_CHUNK_BYTES = 512 * KIB  # nekodrop: 512 KiB I/O chunks
+ # What this side cuts an upload into. A receiver has to take whatever size a
+ # sender chose, so a small one is the safe one.
+-DVZIP_BLOCK_BYTES = 16 * KIB
++DVZIP_BLOCK_BYTES = 64 * KIB  # nekodrop: 64 KiB DVZip blocks
+ DVZIP_STORED = 0x80000000
+ # Photos and videos do not shrink, so a higher level only costs time.
+ DVZIP_LEVEL = 1
+@@ -305,17 +305,41 @@ def _dvzip_block(data):
+     return (len(data) | DVZIP_STORED).to_bytes(4, 'big') + data
+ 
+ 
++def _dvzip_stored(data):
++    return (len(data) | DVZIP_STORED).to_bytes(4, 'big') + data
++
++
+ def encode_dvzip(pieces):
+     """Yield the stream in `pieces` as DVZip blocks, each compressed only if
+-    that makes it smaller."""
++    that makes it smaller. Skips zlib on sustained incompressible runs (e.g.
++    photos/videos) and re-probes periodically so mixed archives still shrink."""
+     held = bytearray()
++    pos = 0
++    incomp_streak = 0
++    skip_left = 0
+     for piece in pieces:
+         held += piece
+-        while len(held) >= DVZIP_BLOCK_BYTES:
+-            yield _dvzip_block(bytes(held[:DVZIP_BLOCK_BYTES]))
+-            del held[:DVZIP_BLOCK_BYTES]
+-    if held:
+-        yield _dvzip_block(bytes(held))
++        while len(held) - pos >= DVZIP_BLOCK_BYTES:
++            block = bytes(memoryview(held)[pos:pos + DVZIP_BLOCK_BYTES])
++            pos += DVZIP_BLOCK_BYTES
++            if skip_left > 0:
++                skip_left -= 1
++                yield _dvzip_stored(block)
++            else:
++                out = _dvzip_block(block)
++                if int.from_bytes(out[:4], 'big') & DVZIP_STORED:
++                    incomp_streak += 1
++                    if incomp_streak >= 4:
++                        skip_left = 32
++                else:
++                    incomp_streak = 0
++                yield out
++        if pos >= 4 * DVZIP_BLOCK_BYTES:
++            del held[:pos]
++            pos = 0
++    if pos < len(held):
++        tail = bytes(memoryview(held)[pos:])
++        yield _dvzip_stored(tail) if skip_left > 0 else _dvzip_block(tail)
+ 
+ 
+ def decode_dvzip(source, target, byte_limit, disk):
+@@ -479,7 +503,7 @@ def open_new(dest, name):
+             fd = os.open(os.path.join(dest, cand), flags, 0o644)
+         except FileExistsError:
+             continue
+-        return cand, os.fdopen(fd, 'wb')
++        return cand, os.fdopen(fd, 'wb', buffering=4 * MIB)  # nekodrop: 4 MiB output buffer
+     raise FileExistsError(name)
+ 
+ 
+-- 
+2.55.0.windows.2
+

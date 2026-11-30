@@ -1,0 +1,121 @@
+From 272bea123e955c80d5304178f65f6825c0e01d42 Mon Sep 17 00:00:00 2001
+From: nekodrop <nekodrop@localhost>
+Date: Mon, 30 Nov 2026 11:48:43 +0800
+Subject: [PATCH] airdrop: follow receivers that re-announce after a transfer
+
+When an iPhone withdraws and re-announces its AirDrop service on a new
+instance/port after a transfer, wait up to FOLLOW_SECONDS (15 s) for a
+receiver with the same name and retry there (#4).
+---
+ airdrop/engine.py | 54 +++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 50 insertions(+), 4 deletions(-)
+
+diff --git a/airdrop/engine.py b/airdrop/engine.py
+index 95373ab..b2ac13a 100644
+--- a/airdrop/engine.py
++++ b/airdrop/engine.py
+@@ -47,6 +47,7 @@ ASK_LONGEST_SECONDS = 300
+ # An accepted sender that uploads nothing is given up on after this.
+ UPLOAD_DUE_SECONDS = 30
+ BIND_RETRY_SECONDS = 5
++FOLLOW_SECONDS = 15  # nekodrop: wait for a receiver that announces itself again
+ LOOPBACK = ('::1', 0)
+ 
+ 
+@@ -321,12 +322,35 @@ class Looking:
+         self._scope = None
+         self._stop = threading.Event()
+         self._shy_said = 0
++        self._gone_names = {}  # nekodrop: key -> name of receivers that went away
+ 
+     def peer(self, key):
+         with self._lock:
+             peer = self._peers.get(key)
+             return peer if peer and peer.name else None
+ 
++    def find(self, key, wait):
++        """nekodrop: the receiver under `key`, or the one that came back with
++        its name, waiting up to `wait` seconds for it."""
++        deadline = time.monotonic() + wait
++        while True:
++            with self._lock:
++                peer = self._peers.get(key)
++                if peer and peer.name:
++                    return peer
++                name = self._gone_names.get(key)
++                if name:
++                    for other in self._peers.values():
++                        if other.name == name:
++                            return other
++            if time.monotonic() >= deadline or not self.wanted.is_set():
++                return None
++            time.sleep(0.5)
++
++    def went_away(self, key):
++        with self._lock:
++            return key in self._gone_names
++
+     def link(self, scope):
+         """Called with the adapter's index when the link comes up, and with
+         None when it goes down."""
+@@ -393,7 +417,9 @@ class Looking:
+         gone, probes = [], []
+         with self._lock:
+             for key in [key for key in self._peers if key not in located]:
+-                if self._peers.pop(key).name:
++                old = self._peers.pop(key)
++                if old.name:
++                    self._gone_names[key] = old.name
+                     gone.append(key)
+             for key, (address, port) in located.items():
+                 peer = self._peers.setdefault(key, Peer(address, port))
+@@ -494,7 +520,8 @@ class Sending:
+             self.events.say('send', id=key, state='failed', reason=reason, detail=detail)
+ 
+         peer = self.looking.peer(peer_key)
+-        if not peer or scope is None:
++        # None for a receiver that went away: looked for again in _run.
++        if (not peer and not self.looking.went_away(peer_key)) or scope is None:
+             failed('gone')
+             return
+         try:
+@@ -506,6 +533,7 @@ class Sending:
+             failed('unreadable', str(error))
+             return
+         watch = SendWatch(self.events, key, sender.archive_bytes(files))
++        watch.peer_key = peer_key
+         with self._lock:
+             self._watches[key] = watch
+         threading.Thread(target=self._run, args=(watch, peer, files, scope),
+@@ -520,8 +548,26 @@ class Sending:
+     def _run(self, watch, peer, files, scope):
+         watch.state('asking')
+         try:
+-            outcome = sender.deliver(peer.address, peer.port, scope, self.context,
+-                                     self.settings.name, files, watch)
++            if peer is None:
++                peer = self.looking.find(watch.peer_key, FOLLOW_SECONDS)
++                if peer is None:
++                    watch.state('failed', reason='gone')
++                    return
++            try:
++                outcome = sender.deliver(peer.address, peer.port, scope, self.context,
++                                         self.settings.name, files, watch)
++            except (ConnectionRefusedError, TimeoutError):
++                # Refused or silent before answering: the receiver may be
++                # announcing itself again on another port.
++                if watch.reached or watch.cancelled:
++                    raise
++                fresh = self.looking.find(watch.peer_key, FOLLOW_SECONDS)
++                if fresh is None or (fresh.address, fresh.port) == (peer.address, peer.port):
++                    raise
++                logging.info('receiver came back on port %d; sending again', fresh.port)
++                peer = fresh
++                outcome = sender.deliver(peer.address, peer.port, scope, self.context,
++                                         self.settings.name, files, watch)
+             watch.state(outcome, done=watch.total if outcome == sender.SENT else None)
+         except TimeoutError:
+             watch.state('failed', reason='stalled' if watch.was_accepted else 'no_answer')
+-- 
+2.55.0.windows.2
+

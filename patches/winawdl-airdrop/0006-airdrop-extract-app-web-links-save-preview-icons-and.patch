@@ -1,0 +1,247 @@
+From 27749d50d331e22ed60cc19d044a083a3b618d08 Mon Sep 17 00:00:00 2001
+From: nekodrop <nekodrop@localhost>
+Date: Mon, 30 Nov 2026 11:48:45 +0800
+Subject: [PATCH] airdrop: extract app web links, save preview icons, and media
+ caps
+
+Extract http(s) URLs from app share strings in Ask items, save Ask
+FileIcon previews to temp files, support NEKODROP_MEDIA_MODE=original
+for HEIC/HEVC capabilities, and emit urls/contact/icon in asked events.
+---
+ airdrop/engine.py   | 17 ++++++++-----
+ airdrop/receiver.py | 58 +++++++++++++++++++++++++++++++-----------
+ airdrop/transfer.py | 61 +++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 116 insertions(+), 20 deletions(-)
+
+diff --git a/airdrop/engine.py b/airdrop/engine.py
+index b2ac13a..71e29b7 100644
+--- a/airdrop/engine.py
++++ b/airdrop/engine.py
+@@ -25,6 +25,7 @@ import time
+ 
+ import identity
+ import mdns
++import nekodrop_identity
+ import netif
+ import receiver
+ import sender
+@@ -139,7 +140,7 @@ class Incoming(receiver.Watcher):
+         self._waiting = {}
+         self._keys = (f'r{number}' for number in itertools.count(1))
+ 
+-    def _open(self, sender_name, model, files, links, waits):
++    def _open(self, sender_name, model, files, links, waits, urls=None, contact=False, icon=''):
+         with self._lock:
+             key = next(self._keys)
+             if waits:
+@@ -148,16 +149,20 @@ class Incoming(receiver.Watcher):
+         sizes = [file['size'] for file in files]
+         total = sum(sizes) if sizes and None not in sizes else None
+         self.events.say('asked', id=key, sender=sender_name, model=model, files=files,
+-                        links=links, total=total, waits=waits)
++                        links=links, urls=urls or [], contact=contact, icon=icon, total=total, waits=waits)
+         return Accepted(key, total)
+ 
+     def asked(self, ask, address, left):
+-        kinds = ask.get('TransferType') or {}
+-        links = sum(1 for item in ask.get('Items') or [] if transfer.is_web_link(item)) \
+-            if 'links' in kinds else 0
++        urls = transfer.extract_web_links(ask)
++        links = len(urls)
++        contact = nekodrop_identity.is_contact(ask.get('SenderRecordData'))
++        tid = ask.get('TransferID')
++        if isinstance(tid, dict):
++            tid = tid.get('id')
++        icon = transfer.save_preview_icon(ask, tid or secrets.token_hex(4))
+         waits = self.settings.ask
+         accepted = self._open(ask.get('SenderComputerName'), ask.get('SenderModelName'),
+-                              announced_files(ask), links, waits)
++                              announced_files(ask), links, waits, urls=urls, contact=contact, icon=icon)
+         how = self._decision(accepted.key, left) if waits else 'accepted'
+         self.events.say('answered', id=accepted.key, how=how)
+         if how != 'accepted':
+diff --git a/airdrop/receiver.py b/airdrop/receiver.py
+index 6e6d2bb..7c2e4ba 100644
+--- a/airdrop/receiver.py
++++ b/airdrop/receiver.py
+@@ -50,6 +50,17 @@ LINGER_RESET = struct.pack('HH', 1, 0)
+ # Version 1 with no codecs listed makes the sender convert to legacy formats
+ # (JPEG, not HEIF). The key has to be present in both answers.
+ MEDIA_CAPABILITIES = json.dumps({'Version': 1}).encode()
++MEDIA_CAPABILITIES_ORIGINAL = json.dumps({
++    'Version': 1,
++    'Codecs': {'hvc1': {'Profiles': {'HEVCMain': {}, 'HEVCMain10': {}}}},
++    'ContainerFormats': {'public.heic': {}, 'public.heif': {}, 'public.avci': {}},
++}).encode()
++
++
++def _media_capabilities():
++    if os.environ.get('NEKODROP_MEDIA_MODE') == 'original':
++        return MEDIA_CAPABILITIES_ORIGINAL
++    return MEDIA_CAPABILITIES
+ 
+ 
+ class HandshakeFailed(Exception):
+@@ -186,9 +197,13 @@ class Handler(BaseHTTPRequestHandler):
+         self.end_headers()
+         self.close_connection = True
+ 
+-    def answer(self, body):
++    def answer(self, body, close=False):
+         self.send_response(200)
++        self.send_header('Content-Type', 'application/octet-stream')
+         self.send_header('Content-Length', str(len(body)))
++        if close:
++            self.send_header('Connection', 'close')
++            self.close_connection = True
+         self.end_headers()
+         self.wfile.write(body)
+ 
+@@ -224,18 +239,22 @@ class Handler(BaseHTTPRequestHandler):
+             self.reject(401, 'not one of the contacts (Contacts Only)')
+             return
+         if self.path == '/Discover':
+-            self.answer(self.identity_plist())
++            status_code = 200 if nekodrop_identity.is_contact(sender_record) else 100
++            self.answer(self.identity_plist(status_code=status_code))
+         else:
+             self.handle_ask(body)
+ 
+-    def identity_plist(self):
++    def identity_plist(self, status_code=None):
+         settings = self.server.settings
+-        return plistlib.dumps({
+-            'ReceiverMediaCapabilities': MEDIA_CAPABILITIES,
++        payload = {
++            'ReceiverMediaCapabilities': _media_capabilities(),
+             'ReceiverComputerName': settings.name,
+             'ReceiverModelName': settings.model,
+             **nekodrop_identity.receiver_extra(),
+-        }, fmt=plistlib.FMT_BINARY)
++        }
++        if status_code is not None:
++            payload['StatusCode'] = status_code
++        return plistlib.dumps(payload, fmt=plistlib.FMT_BINARY)
+ 
+     def handle_ask(self, body):
+         try:
+@@ -268,17 +287,25 @@ class Handler(BaseHTTPRequestHandler):
+             return
+         # A link transfer has no /Upload: the URL is in Items, so accepting
+         # the Ask is the transfer. It is stored and never opened.
+-        if 'links' in kinds:
++        if items:
++            logging.info('ask extras: keys=%s items=%d types=%s bundle=%s files=%d',
++                         sorted(ask.keys()), len(items), sorted(kinds), ask.get('BundleID'), len(files))
++        extracted = transfer.extract_web_links(ask)
++        links_stored = False
++        if 'links' in kinds or extracted:
+             links = []
+-            for item in items:
+-                if not transfer.is_web_link(item):
+-                    logging.warning('ask: ignoring non-web item %.80r', item)
+-                    continue
+-                stored = transfer.store_link(item, self.server.settings.dest)
++            for url in extracted:
++                stored = transfer.store_link(url, self.server.settings.dest)
+                 logging.info('link stored as %s', stored)
+                 links.append(stored)
++            if not extracted and items:
++                for item in items:
++                    logging.warning('ask: ignoring non-web item %.80r', item)
+             watcher.stored(self.accepted, links)
+-        self.answer(self.identity_plist())
++            links_stored = bool(links)
++            if links_stored and hasattr(self.accepted, "__dict__"):
++                self.accepted.links_already_stored = True
++        self.answer(self.identity_plist(), close=(links_stored and not files))
+ 
+     def receive_archive(self, raw, budget, plan, deadline, tid, on_progress):
+         """Store the upload's files; returns their names and whether the body
+@@ -362,7 +389,10 @@ class Handler(BaseHTTPRequestHandler):
+             watcher.upload_failed(token, refused[1])
+             self.reject(*refused)
+             return
+-        watcher.stored(token, written)
++        if not getattr(token, 'links_already_stored', False):
++            watcher.stored(token, written)
++        else:
++            logging.info('upload %s: sidecar file(s) accepted after mixed link ask: %s', tid, ', '.join(written))
+         self.send_response(200)
+         self.send_header('Content-Length', '0')
+         if not ended:
+diff --git a/airdrop/transfer.py b/airdrop/transfer.py
+index 992a590..5a6e5c2 100644
+--- a/airdrop/transfer.py
++++ b/airdrop/transfer.py
+@@ -662,6 +662,67 @@ def is_web_link(item):
+             and not LINK_BREAKING_CHAR.search(item))
+ 
+ 
++WEB_LINK_RE = re.compile(r'https?://[^\s<>"\'\x00-\x1f\x7f]+')
++LINK_TRAILING_PUNCT = '.,;:!?)]}）】》。，；：！？'
++
++
++def extract_web_links(ask):
++    """Return safe http(s) URLs carried in an Ask's Items (plain URLs, share
++    strings such as Bilibili shares containing a URL, or dict values)."""
++    items = ask.get('Items') or []
++    if not items:
++        return []
++    found = []
++    for item in items:
++        if is_web_link(item):
++            if item not in found:
++                found.append(item)
++            continue
++        candidates = []
++        if isinstance(item, str):
++            candidates = WEB_LINK_RE.findall(item)
++        elif isinstance(item, dict):
++            for val in item.values():
++                if isinstance(val, str):
++                    candidates.extend(WEB_LINK_RE.findall(val))
++        for raw in candidates:
++            cleaned = raw.rstrip(LINK_TRAILING_PUNCT)
++            if is_web_link(cleaned) and cleaned not in found:
++                found.append(cleaned)
++    return found
++
++
++def save_preview_icon(ask, key):
++    """Write ask[FileIcon] (JPEG/PNG/JP2 preview bytes) to a temp file for
++    Windows toast hero previews, pruning old temp previews."""
++    icon = ask.get('FileIcon')
++    if not isinstance(icon, (bytes, bytearray)) or len(icon) < 16 or len(icon) > 2 * 1024 * 1024:
++        return ''
++    if icon.startswith(b'\xff\xd8\xff'):
++        ext = '.jpg'
++    elif icon.startswith(b'\x89PNG\r\n\x1a\n'):
++        ext = '.png'
++    elif icon.startswith(b'\x00\x00\x00\x0cjP  ') or icon.startswith(b'\xff\x4f\xff\x51'):
++        ext = '.jp2'
++    else:
++        return ''
++    try:
++        import tempfile
++        root = os.path.join(tempfile.gettempdir(), 'nekodrop-previews')
++        os.makedirs(root, exist_ok=True)
++        entries = sorted((os.path.join(root, n) for n in os.listdir(root)),
++                         key=lambda p: os.path.getmtime(p), reverse=True)
++        for stale in entries[24:]:
++            with contextlib.suppress(OSError):
++                os.unlink(stale)
++        out = os.path.join(root, f'ask-{safe_name(str(key), "icon")}-{os.getpid()}{ext}')
++        with open(out, 'wb') as f:
++            f.write(icon)
++        return out
++    except OSError:
++        return ''
++
++
+ def store_link(url, dest):
+     """Write a received URL into dest as an inert .url shortcut and return the
+     stored name. The URL is written as a value and never opened here."""
+-- 
+2.55.0.windows.2
+

@@ -1,0 +1,410 @@
+From b2c768de97e1ffac8208d28b44320a0402b0c465 Mon Sep 17 00:00:00 2001
+From: nekodrop <nekodrop@localhost>
+Date: Mon, 30 Nov 2026 11:48:46 +0800
+Subject: [PATCH] airdrop: coordinate single BLE beacon publisher and post-send
+ repulse
+
+Support standby BLE advertising (NEKODROP_BLE_STANDBY=1), share a
+single WinRT BLE publisher across standby and looking roles, keep peers
+alive during bulk transfers, and re-pulse BLE on refused/post-send.
+---
+ airdrop/engine.py | 123 ++++++++++++++++++++++++++++++++++++++--------
+ airdrop/sender.py | 123 ++++++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 223 insertions(+), 23 deletions(-)
+
+diff --git a/airdrop/engine.py b/airdrop/engine.py
+index 71e29b7..6b8d631 100644
+--- a/airdrop/engine.py
++++ b/airdrop/engine.py
+@@ -49,6 +49,7 @@ ASK_LONGEST_SECONDS = 300
+ UPLOAD_DUE_SECONDS = 30
+ BIND_RETRY_SECONDS = 5
+ FOLLOW_SECONDS = 15  # nekodrop: wait for a receiver that announces itself again
++BEACON_REPULSE_COOLDOWN_S = 15.0  # nekodrop: min gap between BLE re-pulses
+ LOOPBACK = ('::1', 0)
+ 
+ 
+@@ -245,6 +246,7 @@ class Receiving:
+         self.server = None
+         self.thread = None
+         self.announcer = None
++        self.beacon = None  # nekodrop: advertised while receiving
+         self._said = None
+ 
+     def _say(self, on, reason=None):
+@@ -285,10 +287,23 @@ class Receiving:
+                 return False
+         logging.info('receiving as %s on port %d into %s', self.settings.name,
+                      self.settings.port, self.settings.dest)
++        if os.environ.get('NEKODROP_BLE_STANDBY') == '1':
++            try:
++                self.beacon = sender.Beacon(standby_pulse=0, role='standby')
++                self.beacon.__enter__()
++            except Exception as error:  # noqa: BLE001
++                logging.warning('standby beacon failed: %s', error)
++                self.beacon = None
+         self._say(True)
+         return True
+ 
+     def stop(self, reason=None):
++        if self.beacon:
++            try:
++                self.beacon.__exit__(None, None, None)
++            except Exception:  # noqa: BLE001
++                pass
++            self.beacon = None
+         if self.announcer:
+             self.announcer.stop()
+             self.announcer = None
+@@ -328,12 +343,39 @@ class Looking:
+         self._stop = threading.Event()
+         self._shy_said = 0
+         self._gone_names = {}  # nekodrop: key -> name of receivers that went away
++        self._beacon = None  # nekodrop: active BLE beacon for re-pulse
++        self._hold_until = {}  # nekodrop: key -> deadline while transfer is active
++        self._last_repulse = 0.0
+ 
+     def peer(self, key):
+         with self._lock:
+             peer = self._peers.get(key)
+             return peer if peer and peer.name else None
+ 
++    def keep_alive(self, key, seconds=6.0):
++        if not key:
++            return
++        deadline = time.monotonic() + seconds
++        with self._lock:
++            if deadline > self._hold_until.get(key, 0.0):
++                self._hold_until[key] = deadline
++
++    def release_hold(self, key):
++        with self._lock:
++            self._hold_until.pop(key, None)
++
++    def repulse_beacon(self, reason='peer_gone'):
++        now = time.monotonic()
++        with self._lock:
++            beacon = self._beacon
++            if not beacon or not beacon.on or now - self._last_repulse < BEACON_REPULSE_COOLDOWN_S:
++                return False
++            self._last_repulse = now
++        if beacon.repulse():
++            logging.info('Bluetooth beacon re-pulsed (%s)', reason)
++            return True
++        return False
++
+     def find(self, key, wait):
+         """nekodrop: the receiver under `key`, or the one that came back with
+         its name, waiting up to `wait` seconds for it."""
+@@ -409,11 +451,17 @@ class Looking:
+             return
+         try:
+             with sender.Beacon() as beacon:
+-                self.events.say('looking', on=True, beacon=beacon.on, why=beacon.said)
+-                while not stop.is_set():
+-                    browser.poll()
+-                    self._reconcile(browser.instances.devices(PEER_SILENCE_SECONDS),
+-                                    scope, stop)
++                with self._lock:
++                    self._beacon = beacon
++                try:
++                    self.events.say('looking', on=True, beacon=beacon.on, why=beacon.said)
++                    while not stop.is_set():
++                        browser.poll()
++                        self._reconcile(browser.instances.devices(PEER_SILENCE_SECONDS),
++                                        scope, stop)
++                finally:
++                    with self._lock:
++                        self._beacon = None
+         finally:
+             browser.close()
+ 
+@@ -421,6 +469,11 @@ class Looking:
+         now = time.monotonic()
+         gone, probes = [], []
+         with self._lock:
++            held = [k for k, t in list(self._hold_until.items()) if now < t]
++            for k in [k for k, t in list(self._hold_until.items()) if now >= t]:
++                self._hold_until.pop(k, None)
++            if held:
++                located = {**located, **{k: (self._peers[k].address, self._peers[k].port) for k in held if k in self._peers and k not in located}}
+             for key in [key for key in self._peers if key not in located]:
+                 old = self._peers.pop(key)
+                 if old.name:
+@@ -454,6 +507,8 @@ class Looking:
+         except sender.Unreachable as error:
+             logging.info('a receiver at %s does not answer yet: %s', peer.address, error)
+             found = False
++            if not stop.is_set() and ('10061' in str(error) or 'refused' in str(error).lower()):
++                self.repulse_beacon('refused')
+         with self._lock:
+             peer.probing = False
+             # None is a receiver that keeps its name for those it knows, or
+@@ -495,6 +550,9 @@ class SendWatch(sender.Watch):
+         self.state('sending', done=0)
+ 
+     def progress(self, done):
++        keep = getattr(self, 'keep_alive', None)
++        if keep:
++            keep()
+         now = time.monotonic()
+         if now - self._said >= PROGRESS_GAP_SECONDS:
+             self._said = now
+@@ -541,6 +599,7 @@ class Sending:
+         watch.peer_key = peer_key
+         with self._lock:
+             self._watches[key] = watch
++        watch.keep_alive = lambda: self.looking.keep_alive(peer_key, 6.0)
+         threading.Thread(target=self._run, args=(watch, peer, files, scope),
+                          name='send', daemon=True).start()
+ 
+@@ -551,29 +610,49 @@ class Sending:
+             watch.cancel()
+ 
+     def _run(self, watch, peer, files, scope):
++        self.looking.keep_alive(watch.peer_key, 15.0)
+         watch.state('asking')
++        sent_ok = False
+         try:
+             if peer is None:
+                 peer = self.looking.find(watch.peer_key, FOLLOW_SECONDS)
+                 if peer is None:
+                     watch.state('failed', reason='gone')
+                     return
+-            try:
+-                outcome = sender.deliver(peer.address, peer.port, scope, self.context,
+-                                         self.settings.name, files, watch)
+-            except (ConnectionRefusedError, TimeoutError):
+-                # Refused or silent before answering: the receiver may be
+-                # announcing itself again on another port.
+-                if watch.reached or watch.cancelled:
+-                    raise
+-                fresh = self.looking.find(watch.peer_key, FOLLOW_SECONDS)
+-                if fresh is None or (fresh.address, fresh.port) == (peer.address, peer.port):
+-                    raise
+-                logging.info('receiver came back on port %d; sending again', fresh.port)
+-                peer = fresh
+-                outcome = sender.deliver(peer.address, peer.port, scope, self.context,
+-                                         self.settings.name, files, watch)
++            # iOS sharingd closes TCP port 8770 right after a transfer finishes
++            # until a fresh BLE rising edge wakes it (6-8 s). If a back-to-back
++            # send hits ConnectionRefusedError (10061) before /Ask, trigger BLE
++            # re-pulse and retry for up to 12 s (checking for a new port too).
++            retry_deadline = time.monotonic() + 12.0
++            while True:
++                try:
++                    outcome = sender.deliver(peer.address, peer.port, scope, self.context,
++                                             self.settings.name, files, watch)
++                    break
++                except (ConnectionRefusedError, TimeoutError) as error:
++                    if watch.reached or watch.cancelled:
++                        raise
++                    is_refused = isinstance(error, ConnectionRefusedError)
++                    if is_refused and time.monotonic() < retry_deadline:
++                        self.looking.repulse_beacon('send_refused')
++                        self.looking.keep_alive(watch.peer_key, 6.0)
++                        time.sleep(1.5)
++                        fresh = self.looking.peer(watch.peer_key)
++                        if fresh is not None:
++                            peer = fresh
++                        continue
++                    fresh = self.looking.find(watch.peer_key, FOLLOW_SECONDS)
++                    if fresh is None or (fresh.address, fresh.port) == (peer.address, peer.port):
++                        raise
++                    logging.info('receiver came back on port %d; sending again', fresh.port)
++                    peer = fresh
++                    outcome = sender.deliver(peer.address, peer.port, scope, self.context,
++                                             self.settings.name, files, watch)
++                    break
+             watch.state(outcome, done=watch.total if outcome == sender.SENT else None)
++            sent_ok = outcome == sender.SENT
++            if sent_ok:
++                self.looking.repulse_beacon('post_send')
+         except TimeoutError:
+             watch.state('failed', reason='stalled' if watch.was_accepted else 'no_answer')
+         except (OSError, http.client.HTTPException, ValueError) as error:
+@@ -583,6 +662,10 @@ class Sending:
+                 watch.state('failed', reason='broken' if watch.reached else 'unreachable',
+                             detail=str(error) or type(error).__name__)
+         finally:
++            if sent_ok:
++                self.looking.keep_alive(watch.peer_key, 8.0)
++            else:
++                self.looking.release_hold(watch.peer_key)
+             with self._lock:
+                 del self._watches[watch.key]
+ 
+diff --git a/airdrop/sender.py b/airdrop/sender.py
+index 0f32b4f..9909e41 100644
+--- a/airdrop/sender.py
++++ b/airdrop/sender.py
+@@ -11,6 +11,8 @@ import secrets
+ import socket
+ import ssl
+ import subprocess
++import tempfile
++import threading
+ import sys
+ import time
+ import uuid
+@@ -114,28 +116,91 @@ class Beacon:
+     on and announce AirDrop. Windows PowerShell sends it: it reaches the
+     Bluetooth API with nothing installed."""
+ 
+-    def __init__(self, script=BEACON_SCRIPT):
++    _lock = threading.Lock()
++    _owner = None
++    _refs = 0
++    _looking_refs = 0
++
++    def __init__(self, script=BEACON_SCRIPT, standby_pulse=0, role='looking'):
+         self.script = script
+         self.process = None
+         self.on = False
+         self.said = ''  # why it is off
++        self._pulse_file = None  # nekodrop: BLE re-pulse trigger
++        self._mode_file = None  # nekodrop: looking vs standby mode
++        self._standby_pulse = int(standby_pulse or 0)
++        self._role = role
++        self._proxy = False
++
++    def _write_mode(self, mode):
++        if not self._mode_file:
++            return
++        try:
++            with open(self._mode_file, 'w', encoding='ascii') as handle:
++                handle.write(mode + '\n')
++        except OSError:
++            pass
+ 
+     def __enter__(self):
++        # Single coordinated WinRT BLE publisher process-wide so repulse() always
++        # produces a genuine 2.5 s silent gap over the air instead of being masked
++        # by a second standby publisher.
++        with Beacon._lock:
++            owner = Beacon._owner
++            alive = (owner is not None and owner.on and
++                     (owner.process is None or owner.process.poll() is None))
++            if alive:
++                Beacon._refs += 1
++                if self._role == 'looking':
++                    Beacon._looking_refs += 1
++                    owner._write_mode('looking')
++                self._proxy = True
++                self.on = owner.on
++                self.said = owner.said
++                self.process = None
++                self._pulse_file = owner._pulse_file
++                self._mode_file = owner._mode_file
++                need_edge = self._role == 'looking'
++            else:
++                need_edge = False
++                self._start_unlocked()
++        if need_edge:
++            # Looking attached to an already-running standby beacon: force one
++            # clean 2.5 s OFF->ON rising edge so iOS sharingd wakes immediately.
++            if owner.repulse():
++                logging.info('Bluetooth beacon re-pulsed (looking_start)')
++        return self
++
++    def _start_unlocked(self):
+         shell = os.path.join(os.environ.get('SYSTEMROOT', r'C:\Windows'), 'System32',
+                              'WindowsPowerShell', 'v1.0', 'powershell.exe')
+         try:
+             # A PC that never ran a script of its own refuses script files; this
+             # one is the project's, and the setting holds for this process only.
++            self._pulse_file = os.path.join(tempfile.gettempdir(), f'nekodrop-beacon-{os.getpid()}-{id(self)}.pulse')
++            self._mode_file = os.path.join(tempfile.gettempdir(), f'nekodrop-beacon-{os.getpid()}-{id(self)}.mode')
++            self._write_mode('looking' if self._role == 'looking' else 'standby')
++            env = os.environ.copy()
++            env['NEKODROP_BEACON_PULSE'] = self._pulse_file
++            env['NEKODROP_BEACON_MODE'] = self._mode_file
++            if self._standby_pulse > 0:
++                env['NEKODROP_BEACON_STANDBY_S'] = str(self._standby_pulse)
++            else:
++                env.pop('NEKODROP_BEACON_STANDBY_S', None)
+             self.process = subprocess.Popen(
+                 [shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                  '-File', self.script],
+                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+-                stderr=subprocess.STDOUT, text=True)
++                stderr=subprocess.STDOUT, text=True, env=env)
+             said = self.process.stdout.readline().strip()
+         except OSError as error:
+             said = str(error)
+         self.on = said == BEACON_READY
+         self.said = '' if self.on else said or 'no answer'
++        if self.on:
++            Beacon._owner = self
++            Beacon._refs = 1
++            Beacon._looking_refs = 1 if self._role == 'looking' else 0
+         if self.on:
+             logging.info('Bluetooth beacon on')
+         else:
+@@ -143,10 +208,62 @@ class Beacon:
+                             'its own share sheet is open', said or 'no answer')
+         return self
+ 
+-    def __exit__(self, *_):
++    def repulse(self):
++        """Signal airdrop-beacon.ps1 to stop for 2.5 s and restart advertising."""
++        if self._proxy:
++            with Beacon._lock:
++                owner = Beacon._owner
++            return owner.repulse() if owner and owner is not self else False
++        if not self.on or not self._pulse_file:
++            return False
++        try:
++            with open(self._pulse_file, 'w', encoding='ascii') as handle:
++                handle.write(f'{time.time():.6f}\n')
++            return True
++        except OSError:
++            return False
++
++    def _close_owner(self):
+         if self.process:
+             self.process.terminate()
+             self.process.wait()
++            self.process = None
++        for path in (self._pulse_file, self._mode_file):
++            if path:
++                try:
++                    os.unlink(path)
++                except OSError:
++                    pass
++        self._pulse_file = None
++        self._mode_file = None
++
++    def __exit__(self, *_):
++        to_close = None
++        with Beacon._lock:
++            if self._role == 'looking' and Beacon._looking_refs > 0:
++                Beacon._looking_refs -= 1
++            if self._proxy:
++                self._proxy = False
++                if Beacon._refs > 0:
++                    Beacon._refs -= 1
++                if Beacon._owner is not None:
++                    if Beacon._refs == 0:
++                        to_close = Beacon._owner
++                        Beacon._owner = None
++                    elif Beacon._looking_refs == 0:
++                        Beacon._owner._write_mode('standby')
++            elif Beacon._owner is self:
++                if Beacon._refs > 0:
++                    Beacon._refs -= 1
++                if Beacon._refs == 0:
++                    to_close = self
++                    Beacon._owner = None
++                elif Beacon._looking_refs == 0:
++                    self._write_mode('standby')
++            else:
++                to_close = self
++        if to_close is not None:
++            to_close._close_owner()
+ 
+ 
+ class Watch:
+-- 
+2.55.0.windows.2
+

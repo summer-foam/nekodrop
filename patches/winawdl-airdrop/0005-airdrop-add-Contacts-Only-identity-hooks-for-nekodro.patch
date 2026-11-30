@@ -1,0 +1,100 @@
+From aaf751c20075ee9501ead266565fd0f7258bcd22 Mon Sep 17 00:00:00 2001
+From: nekodrop <nekodrop@localhost>
+Date: Mon, 30 Nov 2026 11:48:44 +0800
+Subject: [PATCH] airdrop: add Contacts Only identity hooks for
+ nekodrop_identity
+
+Hook receiver.py and sender.py into nekodrop_identity (shipped beside
+the engine) for Apple-signed TLS certificates, /Discover and /Ask
+SenderRecordData validation, and Contacts Only filtering.
+---
+ airdrop/receiver.py | 12 +++++++++++-
+ airdrop/sender.py   |  7 ++++++-
+ 2 files changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/airdrop/receiver.py b/airdrop/receiver.py
+index df1b95f..6e6d2bb 100644
+--- a/airdrop/receiver.py
++++ b/airdrop/receiver.py
+@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ 
+ import identity
+ import mdns
++import nekodrop_identity
+ import netif
+ import redact
+ import transfer
+@@ -215,6 +216,13 @@ class Handler(BaseHTTPRequestHandler):
+         except transfer.RequestBodyError as error:
+             self.reject(error.status, str(error))
+             return
++        try:
++            sender_record = plistlib.loads(body).get('SenderRecordData') if body else None
++        except Exception:
++            sender_record = None
++        if not nekodrop_identity.allowed(sender_record):
++            self.reject(401, 'not one of the contacts (Contacts Only)')
++            return
+         if self.path == '/Discover':
+             self.answer(self.identity_plist())
+         else:
+@@ -226,6 +234,7 @@ class Handler(BaseHTTPRequestHandler):
+             'ReceiverMediaCapabilities': MEDIA_CAPABILITIES,
+             'ReceiverComputerName': settings.name,
+             'ReceiverModelName': settings.model,
++            **nekodrop_identity.receiver_extra(),
+         }, fmt=plistlib.FMT_BINARY)
+ 
+     def handle_ask(self, body):
+@@ -462,7 +471,8 @@ def bind_receiver(port, settings):
+ def tls_context(keys_dir):
+     certificate, key = identity.ensure_self_signed(keys_dir)
+     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+-    context.load_cert_chain(certificate, key)
++    if not nekodrop_identity.load_into(context):
++        context.load_cert_chain(certificate, key)
+     # Senders present self-signed certificates, so none is asked for.
+     context.verify_mode = ssl.CERT_NONE
+     return context
+diff --git a/airdrop/sender.py b/airdrop/sender.py
+index 3cbc967..0f32b4f 100644
+--- a/airdrop/sender.py
++++ b/airdrop/sender.py
+@@ -19,6 +19,7 @@ from typing import NamedTuple
+ import cpio
+ import identity
+ import mdns
++import nekodrop_identity
+ import netif
+ import transfer
+ 
+@@ -193,6 +194,9 @@ def client_context(keys_dir):
+     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+     context.check_hostname = False
+     context.verify_mode = ssl.CERT_NONE
++    # With an Apple ID identity the Apple-signed certificate goes on: an
++    # iPhone takes that one (a self-signed one it refuses, see above).
++    nekodrop_identity.load_into(context)
+     return context
+ 
+ 
+@@ -241,7 +245,7 @@ def receiver_identity(address, port, scope, context):
+     cannot be talked to for now."""
+     connection = Connection(address, port, scope, context, CONNECT_SECONDS)
+     try:
+-        status, body = post_plist(connection, '/Discover', {})
++        status, body = post_plist(connection, '/Discover', nekodrop_identity.sender_body({}))
+         if status != 200:
+             return None
+         answer = plistlib.loads(body)
+@@ -317,6 +321,7 @@ def ask_body(sender_name, files, transfer_id):
+         'BundleID': 'com.apple.finder',
+         'SenderComputerName': sender_name,
+         'SenderModelName': DEFAULT_MODEL,
++        **nekodrop_identity.sender_extra(),
+         'Items': [],
+         'Files': [{
+             'FileName': file.name,
+-- 
+2.55.0.windows.2
+

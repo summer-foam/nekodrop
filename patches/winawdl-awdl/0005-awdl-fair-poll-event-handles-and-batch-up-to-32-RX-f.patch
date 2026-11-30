@@ -1,0 +1,87 @@
+From c69050e3e8c97f8b52a375e92a72b0917af1da34 Mon Sep 17 00:00:00 2001
+From: nekodrop <nekodrop@localhost>
+Date: Mon, 30 Nov 2026 11:48:49 +0800
+Subject: [PATCH] awdl: fair-poll event handles and batch up to 32 RX frames
+
+Poll all remaining ready handles after WaitForMultipleObjects in
+ev_win.c so a persistently signaled SHM RX event never starves host_fd,
+and batch up to 32 frames per pcap_dispatch call in io_win.c.
+---
+ awdl/win/ev_win.c |  6 ++++++
+ awdl/win/io_win.c | 42 +++++++++++++++++++++++-------------------
+ 2 files changed, 29 insertions(+), 19 deletions(-)
+
+diff --git a/awdl/win/ev_win.c b/awdl/win/ev_win.c
+index 178abcc..d1c5ef2 100644
+--- a/awdl/win/ev_win.c
++++ b/awdl/win/ev_win.c
+@@ -193,6 +193,12 @@ static void wait_for_work(struct ev_loop *loop) {
+ 	DWORD index = result - WAIT_OBJECT_0;
+ 	if (index < count && watchers[index])
+ 		ev_feed_event(loop, watchers[index], EV_READ);
++	/* Fair poll: never starve later handles (e.g. host_fd TCP ACKs) behind
++	 * a persistently signaled manual-reset SHM RX event. */
++	for (DWORD i = index + 1; i < count; i++) {
++		if (watchers[i] && WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0)
++			ev_feed_event(loop, watchers[i], EV_READ);
++	}
+ }
+ 
+ void ev_run(struct ev_loop *loop, int flags) {
+diff --git a/awdl/win/io_win.c b/awdl/win/io_win.c
+index 4625b5e..6495113 100644
+--- a/awdl/win/io_win.c
++++ b/awdl/win/io_win.c
+@@ -152,26 +152,30 @@ void io_state_free(struct io_state *state) {
+ int pcap_dispatch(pcap_t *handle, int count, pcap_handler callback, unsigned char *user) {
+ 	(void) count;
+ 	static uint8_t frame[RADIO_CLIENT_MAX_FRAME];
+-	int length = radio_client_pop(handle->radio, frame);
+-	if (length == 0 && merge.length) {
+-		/* The queue is empty, but the rest of an aggregate may still be
+-		 * on its way from the radio. */
+-		if (frame_before_delivery())
+-			length = radio_client_pop(handle->radio, frame);
+-		else
+-			deliver_joined();
+-	}
+-	if (length == 0)
+-		return 0;
+-	joining.last_frame_us = now_us();
+-	length = frame_fixup_received(frame, length);
+ 	static uint8_t announced[SERVICE_BRIDGE_MAX_PACKET];
+-	int announced_len = service_bridge_packet(frame, length, announced);
+-	if (announced_len && host)
+-		host_if_write(host, announced, announced_len);
+-	struct pcap_pkthdr header = {.caplen = (uint32_t) length, .len = (uint32_t) length};
+-	callback(user, &header, frame);
+-	return 1;
++	int handled = 0;
++	while (handled < 32) {
++		int length = radio_client_pop(handle->radio, frame);
++		if (length == 0 && merge.length) {
++			/* The queue is empty, but the rest of an aggregate may still be
++			 * on its way from the radio. */
++			if (frame_before_delivery())
++				length = radio_client_pop(handle->radio, frame);
++			else
++				deliver_joined();
++		}
++		if (length == 0)
++			break;
++		joining.last_frame_us = now_us();
++		length = frame_fixup_received(frame, length);
++		int announced_len = service_bridge_packet(frame, length, announced);
++		if (announced_len && host)
++			host_if_write(host, announced, announced_len);
++		struct pcap_pkthdr header = {.caplen = (uint32_t) length, .len = (uint32_t) length};
++		callback(user, &header, frame);
++		handled++;
++	}
++	return handled;
+ }
+ 
+ int wlan_send(const struct io_state *state, const uint8_t *buf, int len) {
+-- 
+2.55.0.windows.2
+

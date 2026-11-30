@@ -1,0 +1,42 @@
+From 2e1338adcf758c6e831b295fc959c5e8e8d956e5 Mon Sep 17 00:00:00 2001
+From: nekodrop <nekodrop@localhost>
+Date: Mon, 30 Nov 2026 11:48:48 +0800
+Subject: [PATCH] awdl: enlarge Wintun ring to 8 MiB and RX max frame to 12800
+ bytes
+
+Double Wintun ring buffer to 8 MiB and raise RADIO_CLIENT_MAX_FRAME to
+12800 bytes to accommodate 8/12 KiB RX A-MSDUs plus radiotap headers.
+---
+ awdl/win/host_if.c      | 2 +-
+ awdl/win/radio_client.h | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/awdl/win/host_if.c b/awdl/win/host_if.c
+index 24ae33e..77238d6 100644
+--- a/awdl/win/host_if.c
++++ b/awdl/win/host_if.c
+@@ -14,7 +14,7 @@
+ 
+ #define ADAPTER_NAME L"" HOST_IF_NAME
+ #define TUNNEL_TYPE L"winawdl"
+-#define RING_BYTES 0x400000
++#define RING_BYTES 0x800000 /* nekodrop: 8 MiB Wintun ring for bursty HE80 throughput */
+ /* OWL's limit: leaves room for the AWDL and 802.11 headers in one frame. */
+ #define HOST_MTU 1450
+ static unsigned long host_mtu = HOST_MTU;
+diff --git a/awdl/win/radio_client.h b/awdl/win/radio_client.h
+index 5b6fbf0..ac9b60c 100644
+--- a/awdl/win/radio_client.h
++++ b/awdl/win/radio_client.h
+@@ -5,7 +5,7 @@
+ #include <stdint.h>
+ 
+ /* AWDL frames stay under 2.4 KiB; larger ones are not ours and are dropped. */
+-#define RADIO_CLIENT_MAX_FRAME 4096
++#define RADIO_CLIENT_MAX_FRAME 12800 /* nekodrop: fit 8/12 KiB RX A-MSDUs + radiotap */
+ 
+ struct radio_client;
+ 
+-- 
+2.55.0.windows.2
+

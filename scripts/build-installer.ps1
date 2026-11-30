@@ -53,10 +53,10 @@ Copy-Item "$repo\third_party\winawdl\build\awdl\awdld.exe", "$repo\third_party\w
 'airdrop engine'
 New-Item -ItemType Directory -Force "$stage\airdrop" | Out-Null
 Copy-Item "$repo\third_party\winawdl\airdrop\*.py", "$repo\third_party\winawdl\airdrop\LICENSE" "$stage\airdrop\"
-# nekodrop's Apple ID identity for the engine (Contacts Only), hooked in by patch-engine.py.
+# nekodrop's Apple ID identity for the engine (Contacts Only), hooked in by the patch queue.
 Copy-Item "$repo\installer\nekodrop_identity.py" "$stage\airdrop\"
-& python -I "$PSScriptRoot\patch-engine.py" "$stage\airdrop"
-if ($LASTEXITCODE -ne 0) { throw 'engine patch failed' }
+& "$PSScriptRoot\apply-patch-queue.ps1" -TargetDir "$stage\airdrop" -PatchDir "$repo\patches\winawdl-airdrop" -Strip 2
+if ($LASTEXITCODE -ne 0) { throw 'engine patch queue failed' }
 # sender.py looks for the Bluetooth beacon script in ..\scripts beside its own folder.
 New-Item -ItemType Directory -Force "$stage\scripts" | Out-Null
 # nekodrop's copy (#22): leaves the install folder and exits with the engine.

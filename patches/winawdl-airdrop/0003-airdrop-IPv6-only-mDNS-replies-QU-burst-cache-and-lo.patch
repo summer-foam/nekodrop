@@ -1,0 +1,238 @@
+From bb96e2f8cd5df583b059502a32fa0b3bf74fd11b Mon Sep 17 00:00:00 2001
+From: nekodrop <nekodrop@localhost>
+Date: Mon, 30 Nov 2026 11:48:43 +0800
+Subject: [PATCH] airdrop: IPv6-only mDNS replies, QU burst cache, and loopback
+ filter
+
+Answer macOS host A/AAAA queries with IPv6-only records and RFC 6762
+NSEC bitmaps (#51, #55), keep distinct unicast QU replies during query
+bursts with IPV6_UNICAST_HOPS=255 (#110), and ignore local awdl0
+multicast loopback between Browser and Announcer sockets.
+---
+ airdrop/mdns.py | 124 ++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 98 insertions(+), 26 deletions(-)
+
+diff --git a/airdrop/mdns.py b/airdrop/mdns.py
+index bae0caf..ec08107 100644
+--- a/airdrop/mdns.py
++++ b/airdrop/mdns.py
+@@ -4,6 +4,7 @@ records OpenDrop and omdrop publish for AirDrop, and looks for the instances
+ others announce."""
+ import ipaddress
+ import logging
++import netif
+ import socket
+ import struct
+ import threading
+@@ -13,6 +14,7 @@ GROUP = 'ff02::fb'
+ PORT = 5353
+ MAX_PACKET = 9000
+ 
++TYPE_A = 1
+ TYPE_PTR, TYPE_TXT, TYPE_AAAA, TYPE_SRV, TYPE_NSEC = 12, 16, 28, 33, 47
+ CLASS_IN = 1
+ CACHE_FLUSH = 0x8000
+@@ -26,17 +28,27 @@ TTL_HOST = 120
+ ANNOUNCE_PERIOD_S = 2.0
+ # Senders repeat a query several times within a few milliseconds.
+ MIN_REPLY_GAP_S = 0.1
++MAX_RECENT_QU_REPLIES = 64
+ POINTER_MASK = 0xC0
+ # More labels and pointers than any valid name has.
+ MAX_NAME_STEPS = 128
+-# NSEC type bitmap, window 0, with bits 28 (AAAA) and 47 (NSEC) set.
+-HOST_TYPES = bytes([0, 6, 0, 0, 0, 0x08, 0, 0x01])
++# Synthesized mDNS NSEC: window 0, only type 28 (AAAA) exists.
++HOST_TYPES = bytes([0, 4, 0, 0, 0, 0x08])
+ # A browser asks again this often, for the same reason.
+ QUERY_PERIOD_S = 0.5
+ RECORD_FIXED_BYTES = 10
+ HEADER_BYTES = 12
+ 
+ 
++def _parse_ipv6(address):
++    if not address:
++        return None
++    try:
++        return ipaddress.IPv6Address(str(address).split('%')[0])
++    except ValueError:
++        return None
++
++
+ def encode_name(name):
+     out = b''
+     for label in name.rstrip('.').split('.'):
+@@ -67,22 +79,35 @@ def decode_name(packet, offset):
+     raise ValueError('name does not terminate')
+ 
+ 
+-def question_names(packet):
+-    """Lower-cased names a query asks about; empty for responses and for
+-    anything malformed."""
++def questions_in_with_qu(packet):
++    """((name, type) set, any_qu) from IN-class mDNS questions."""
+     try:
+-        _, flags, questions = struct.unpack_from('!HHH', packet)
++        _, flags, questions, _, _, _ = struct.unpack_from('!HHHHHH', packet)
+         if flags & FLAG_RESPONSE:
+-            return set()
+-        names = set()
+-        offset = 12
++            return set(), False
++        found = set()
++        any_qu = False
++        offset = HEADER_BYTES
+         for _ in range(questions):
+             name, offset = decode_name(packet, offset)
++            rtype, rclass = struct.unpack_from('!HH', packet, offset)
+             offset += 4
+-            names.add(name.lower())
+-        return names
++            if rclass & ~CACHE_FLUSH == CLASS_IN:
++                found.add((name.lower(), rtype))
++                if rclass & CACHE_FLUSH:
++                    any_qu = True
++        return found, any_qu
+     except (IndexError, struct.error, ValueError):
+-        return set()
++        return set(), False
++
++
++def questions_in(packet):
++    """(name, type) from IN-class mDNS questions, including QU questions."""
++    return questions_in_with_qu(packet)[0]
++
++
++def question_names(packet):
++    return {name for name, _ in questions_in(packet)}
+ 
+ 
+ def query(questions):
+@@ -192,9 +217,11 @@ class Instances:
+ class Browser:
+     """Asks one interface for a service type and keeps what answers."""
+ 
+-    def __init__(self, service_type, interface_index):
++    def __init__(self, service_type, interface_index, own_address=None):
+         self.instances = Instances(service_type)
+         self.interface_index = interface_index
++        _addr = own_address if own_address is not None else netif.link_local_address(interface_index)
++        self._own_address = _parse_ipv6(_addr)
+         self.sock = open_socket(interface_index)
+         self.sock.settimeout(QUERY_PERIOD_S)
+         self._last_asked = 0.0
+@@ -221,9 +248,10 @@ class Browser:
+             logging.warning('mdns: receive failed: %s', error)
+             time.sleep(MIN_REPLY_GAP_S)
+             return self.instances.located()
+-        if sender[3] == self.interface_index:
++        src = sender[0].split('%')[0]
++        if sender[3] == self.interface_index and (self._own_address is None or _parse_ipv6(src) != self._own_address):
+             self.heard += bool(response_records(packet))
+-            self.instances.feed(packet, sender[0].split('%')[0])
++            self.instances.feed(packet, src)
+         return self.instances.located()
+ 
+ 
+@@ -246,6 +274,18 @@ class Service:
+         return {name.lower() for name in
+                 (self.type_name, self.instance_name, self.host_name)}
+ 
++    def address_response(self, types):
++        """Reply to host address queries, with the requested result in Answer."""
++        unique = CLASS_IN | CACHE_FLUSH
++        aaaa = _record(self.host_name, TYPE_AAAA, unique, TTL_HOST, self.address.packed)
++        nsec = _record(self.host_name, TYPE_NSEC, unique, TTL_HOST,
++                       encode_name(self.host_name) + HOST_TYPES)
++        answers, additional = [], []
++        (answers if TYPE_AAAA in types else additional).append(aaaa)
++        (answers if TYPE_A in types else additional).append(nsec)
++        header = struct.pack('!HHHHHH', 0, RESPONSE_FLAGS, 0, len(answers), 0, len(additional))
++        return header + b''.join(answers + additional)
++
+     def response(self, alive=True):
+         """One unsolicited response carrying every record. `alive=False`
+         gives the goodbye form, with all lifetimes zero."""
+@@ -280,6 +320,7 @@ def open_socket(interface_index):
+         sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, membership)
+         sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, interface_index)
+         sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
++        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS, 255)
+         sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_LOOP, 0)
+         sock.settimeout(ANNOUNCE_PERIOD_S)
+     except OSError:
+@@ -308,8 +349,11 @@ class Announcer:
+         self.sock.close()
+ 
+     def _send(self, packet):
++        self._send_to(packet, (GROUP, PORT, 0, self.interface_index))
++
++    def _send_to(self, packet, target):
+         try:
+-            self.sock.sendto(packet, (GROUP, PORT, 0, self.interface_index))
++            self.sock.sendto(packet, target)
+         except OSError as error:
+             logging.warning('mdns: send failed: %s', error)
+ 
+@@ -325,20 +369,48 @@ class Announcer:
+                 logging.warning('mdns: receive failed: %s', error)
+                 time.sleep(MIN_REPLY_GAP_S)
+             return False
+-        if sender[3] != self.interface_index:
++        if sender[3] != self.interface_index or _parse_ipv6(sender[0]) == self.service.address:
+             return False
+-        asked = question_names(packet) & self.service.names()
++        names = self.service.names()
++        raw_asked, any_qu = questions_in_with_qu(packet)
++        asked = {(name, rtype) for name, rtype in raw_asked if name in names}
++        self._last_qu_sender = (sender[0], sender[1], 0, self.interface_index) if (asked and any_qu) else None
+         if asked:
+-            logging.info('mdns: %s asked for %s', sender[0].split('%')[0],
+-                         ', '.join(sorted(asked)))
+-        return bool(asked)
++            logging.info('mdns: %s asked for %s%s', sender[0].split('%')[0],
++                         ', '.join(f'{name} (type {rtype})' for name, rtype in sorted(asked)),
++                         ' (QU)' if any_qu else '')
++        return asked
+ 
+     def _run(self):
+         announcement = self.service.response()
+-        last_sent = 0.0
++        last_announce = last_reply = float('-inf')
++        recent_unicast = {}
+         while not self.stopping.is_set():
+-            asked = self._asked()
+-            since = time.monotonic() - last_sent
+-            if (asked and since >= MIN_REPLY_GAP_S) or since >= ANNOUNCE_PERIOD_S:
++            now = time.monotonic()
++            if now - last_announce >= ANNOUNCE_PERIOD_S:
+                 self._send(announcement)
+-                last_sent = time.monotonic()
++                last_announce = now
++            asked = self._asked()
++            now = time.monotonic()
++            if not asked or self.stopping.is_set():
++                continue
++            host = self.service.host_name.lower()
++            if all(name == host and rtype in (TYPE_A, TYPE_AAAA) for name, rtype in asked):
++                reply = self.service.address_response({rtype for _, rtype in asked})
++            else:
++                reply = announcement
++            qu_target = getattr(self, '_last_qu_sender', None)
++            if qu_target is not None:
++                key = qu_target, reply
++                if now - recent_unicast.get(key, float('-inf')) >= MIN_REPLY_GAP_S:
++                    if len(recent_unicast) >= MAX_RECENT_QU_REPLIES:
++                        recent_unicast = {k: sent for k, sent in recent_unicast.items()
++                                          if now - sent < MIN_REPLY_GAP_S}
++                    if len(recent_unicast) < MAX_RECENT_QU_REPLIES:
++                        self._send_to(reply, qu_target)
++                        recent_unicast[key] = now
++            if now - last_reply >= MIN_REPLY_GAP_S:
++                self._send(reply)
++                last_reply = now
++                if reply is announcement:
++                    last_announce = now
+-- 
+2.55.0.windows.2
+

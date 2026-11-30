@@ -1,0 +1,103 @@
+From aea52e63577c78a1ce2d4f95efc1ac865559dae6 Mon Sep 17 00:00:00 2001
+From: nekodrop <nekodrop@localhost>
+Date: Mon, 30 Nov 2026 11:48:42 +0800
+Subject: [PATCH] airdrop: stable service id, spare ports, lazy outdir, no
+ client cert
+
+Keep a stable mDNS instance name via NEKODROP_SERVICE_ID across engine
+restarts, fall back to spare receiver ports (8771-8779, 18771-18779,
+28771-28779) when a port is blocked, validate --outdir lazily (#45),
+and omit the self-signed TLS client certificate in sender.py so iPhones
+do not reject /Discover and /Ask with SSLV3_ALERT_BAD_CERTIFICATE.
+---
+ airdrop/engine.py | 23 ++++++++++++++++++++---
+ airdrop/sender.py |  8 ++++----
+ 2 files changed, 24 insertions(+), 7 deletions(-)
+
+diff --git a/airdrop/engine.py b/airdrop/engine.py
+index ced15ce..95373ab 100644
+--- a/airdrop/engine.py
++++ b/airdrop/engine.py
+@@ -16,6 +16,7 @@ import http.client
+ import itertools
+ import json
+ import logging
++import os
+ import secrets
+ import socket
+ import sys
+@@ -49,6 +50,22 @@ BIND_RETRY_SECONDS = 5
+ LOOPBACK = ('::1', 0)
+ 
+ 
++SPARE_PORTS = (*range(8771, 8780), *range(18771, 18780), *range(28771, 28780))  # nekodrop: firewall allows these; avoids Hyper-V excluded blocks (#30)
++
++
++def _bind_spare(settings, watcher):
++    ports = [settings.port] + [p for p in SPARE_PORTS if p != settings.port]
++    for port in ports:
++        try:
++            return receiver.Receiver(port, settings, watcher)
++        except OSError as error:
++            blocked = (error.errno in (errno.EADDRINUSE, errno.EACCES)
++                       or getattr(error, 'winerror', None) in (10013, 10048))
++            if not blocked or port == ports[-1]:
++                raise
++            logging.warning('port %d unavailable (%s), trying the next', port, error)
++
++
+ class Events:
+     """Writes events for the driving program. `closed` is set when it has
+     stopped reading."""
+@@ -236,7 +253,7 @@ class Receiving:
+             return True
+         self.settings.interface_index = index
+         try:
+-            server = receiver.Receiver(self.settings.port, self.settings, self.watcher)
++            server = _bind_spare(self.settings, self.watcher)
+         except OSError as error:
+             held = error.errno == errno.EADDRINUSE
+             self._say(False, 'port_held' if held else str(error))
+@@ -249,7 +266,7 @@ class Receiving:
+                                        daemon=True)
+         self.thread.start()
+         if not self.loopback:
+-            service_id = secrets.token_hex(6)
++            service_id = os.environ.get('NEKODROP_SERVICE_ID') or secrets.token_hex(6)
+             try:
+                 self.announcer = mdns.Announcer(
+                     mdns.Service(receiver.SERVICE_TYPE, service_id, f'{service_id}.local',
+@@ -626,7 +643,7 @@ def parse_args(argv):
+                         default=socket.gethostname().split('.')[0])
+     parser.add_argument('--model', type=receiver.valid_model, default=receiver.DEFAULT_MODEL)
+     parser.add_argument('--outdir', dest='dest', type=receiver.valid_dir,
+-                        default=receiver.valid_dir('~/Downloads'))
++                        default='~/Downloads')  # nekodrop: checked only when --outdir is missing (#45)
+     parser.add_argument('--take-all', dest='ask', action='store_false',
+                         help='store what anyone sends without asking')
+     parser.add_argument('--max-receive-percent', type=receiver.valid_percent,
+diff --git a/airdrop/sender.py b/airdrop/sender.py
+index ad42a84..5b989e0 100644
+--- a/airdrop/sender.py
++++ b/airdrop/sender.py
+@@ -175,13 +175,13 @@ class Progress:
+ 
+ 
+ def client_context(keys_dir):
+-    certificate, key = identity.ensure_self_signed(keys_dir)
++    # Present no client certificate.  An iPhone in Everyone mode rejects a
++    # self-signed one with SSLV3_ALERT_BAD_CERTIFICATE on every connection.
++    # AirDrop receivers accept a connection with no client cert; identity
++    # is carried in the plist record, not in the TLS client certificate.
+     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+-    # A receiver visible to everyone presents a certificate nothing vouches
+-    # for, and takes ours the same way.
+     context.check_hostname = False
+     context.verify_mode = ssl.CERT_NONE
+-    context.load_cert_chain(certificate, key)
+     return context
+ 
+ 
+-- 
+2.55.0.windows.2
+

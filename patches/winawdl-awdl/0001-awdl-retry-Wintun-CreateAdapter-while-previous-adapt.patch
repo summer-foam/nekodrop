@@ -1,0 +1,35 @@
+From ea4d83001a4b1c7c0558c28d89052c2533a2d716 Mon Sep 17 00:00:00 2001
+From: nekodrop <nekodrop@localhost>
+Date: Mon, 30 Nov 2026 11:48:47 +0800
+Subject: [PATCH] awdl: retry Wintun CreateAdapter while previous adapter
+ closes
+
+Retry CreateAdapter on ERROR_ALREADY_EXISTS (up to 40 x 250 ms) so
+rapid awdld restarts after a radio restart wait for the previous
+Wintun adapter to finish tearing down (#30).
+---
+ awdl/win/host_if.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/awdl/win/host_if.c b/awdl/win/host_if.c
+index 18693fb..7f976ca 100644
+--- a/awdl/win/host_if.c
++++ b/awdl/win/host_if.c
+@@ -151,7 +151,13 @@ struct host_if *host_if_open(const uint8_t address[16], char *error, size_t erro
+ 	if (!host->dll)
+ 		return fail(host, error, error_len, "no usable wintun.dll beside the executable",
+ 			    GetLastError());
+-	host->adapter = host->api.CreateAdapter(ADAPTER_NAME, TUNNEL_TYPE, &adapter_guid);
++	/* nekodrop (#30): the previous awdld's adapter may still be going away. */
++	for (int tries = 0;; tries++) {
++		host->adapter = host->api.CreateAdapter(ADAPTER_NAME, TUNNEL_TYPE, &adapter_guid);
++		if (host->adapter || GetLastError() != ERROR_ALREADY_EXISTS || tries >= 40)
++			break;
++		Sleep(250);
++	}
+ 	if (!host->adapter)
+ 		return fail(host, error, error_len,
+ 			    "cannot create the adapter; Administrator rights are needed",
+-- 
+2.55.0.windows.2
+
